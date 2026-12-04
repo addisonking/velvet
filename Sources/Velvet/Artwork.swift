@@ -21,26 +21,80 @@ enum ArtworkProcessing {
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
 
-    /// heavily blurred, slightly saturated copy for backdrops
-    static func blurred(_ image: NSImage) -> CGImage? {
+    /// soft blotches of the artwork's colors for backdrops. the cover gets crushed to a tiny grid so
+    /// no detail survives, then graded so dark covers still glow and bright ones don't blind.
+    static func colorField(_ image: NSImage) -> CGImage? {
         guard let cg = cgImage(image) else { return nil }
-        let input = CIImage(cgImage: cg)
+        let src = 120, n = 5, cell = src / n
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: nil, width: src, height: src, bitsPerComponent: 8, bytesPerRow: src * 4, space: space, bitmapInfo: info),
+              let tiny = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: space, bitmapInfo: info),
+              let srcData = ctx.data, let tinyData = tiny.data else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: src, height: src))
+
+        let px = srcData.bindMemory(to: UInt8.self, capacity: src * src * 4)
+        let out = tinyData.bindMemory(to: UInt8.self, capacity: n * n * 4)
+
+        // vivid pixels outweigh dull ones so a splash of color isn't averaged into mud
+        func average(_ xs: Range<Int>, _ ys: Range<Int>) -> (r: Double, g: Double, b: Double) {
+            var r = 0.0, g = 0.0, b = 0.0, total = 0.0
+            for y in ys {
+                for x in xs {
+                    let i = (y * src + x) * 4
+                    let pr = Double(px[i]) / 255, pg = Double(px[i + 1]) / 255, pb = Double(px[i + 2]) / 255
+                    let chroma = max(pr, pg, pb) - min(pr, pg, pb)
+                    let w = 0.03 + chroma * chroma
+                    r += pr * w; g += pg * w; b += pb * w; total += w
+                }
+            }
+            return (r / total, g / total, b / total)
+        }
+        let accent = average(0..<src, 0..<src)
+
+        var cells: [(h: CGFloat, s: CGFloat, v: CGFloat)] = []
+        for cy in 0..<n {
+            for cx in 0..<n {
+                let c = average(cx * cell..<(cx + 1) * cell, cy * cell..<(cy + 1) * cell)
+                // a little of the cover's overall accent ties the patches together and tints the darks
+                let mix = 0.12
+                var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+                NSColor(
+                    srgbRed: c.r + (accent.r - c.r) * mix,
+                    green: c.g + (accent.g - c.g) * mix,
+                    blue: c.b + (accent.b - c.b) * mix,
+                    alpha: 1
+                ).getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+                cells.append((h, s, v))
+            }
+        }
+
+        // stretch the patches apart in brightness so flat covers still have light and shadow to move around
+        let lo = cells.map(\.v).min() ?? 0, hi = cells.map(\.v).max() ?? 1
+        let gain = min(0.56 / max(hi - lo, 0.01), 3)
+        for (i, c) in cells.enumerated() {
+            let v = 0.13 + min((c.v - lo) * gain, 0.6)
+            let graded = NSColor(hue: c.h, saturation: min(c.s * 1.6, 0.95), brightness: v, alpha: 1)
+                .usingColorSpace(.sRGB) ?? .black
+            out[i * 4] = UInt8(graded.redComponent * 255)
+            out[i * 4 + 1] = UInt8(graded.greenComponent * 255)
+            out[i * 4 + 2] = UInt8(graded.blueComponent * 255)
+            out[i * 4 + 3] = 255
+        }
+        guard let grid = tiny.makeImage() else { return nil }
+
+        // smooth upscale, then blur away the grid so it reads as soft paint
         let side: CGFloat = 256
-        let scale = side / max(input.extent.width, input.extent.height)
-        let small = input.transformed(by: .init(scaleX: scale, y: scale))
-        let extent = small.extent
-
-        let saturate = CIFilter.colorControls()
-        saturate.inputImage = small.clampedToExtent()
-        saturate.saturation = 1.75
-        saturate.brightness = -0.02
-
+        let up = CIImage(cgImage: grid).samplingLinear()
+            .transformed(by: .init(scaleX: side / CGFloat(n), y: side / CGFloat(n)))
+            .clampedToExtent()
         let blur = CIFilter.gaussianBlur()
-        blur.inputImage = saturate.outputImage
-        blur.radius = 26
-
-        guard let out = blur.outputImage?.cropped(to: extent) else { return nil }
-        return context.createCGImage(out, from: extent)
+        blur.inputImage = up
+        blur.radius = 20
+        let extent = CGRect(x: 0, y: 0, width: side, height: side)
+        guard let field = blur.outputImage?.cropped(to: extent) else { return nil }
+        return context.createCGImage(field, from: extent)
     }
 
     /// mirrored | sharp center | mirrored with a true per-pixel CIMaskedVariableBlur
