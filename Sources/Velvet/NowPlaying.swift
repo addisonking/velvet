@@ -48,6 +48,14 @@ final class NowPlaying {
     private let bridge = MediaBridge()
     private var lastTrackKey = ""
     private var artworkTask: Task<Void, Never>?
+    /// browsers publish each cover twice (a big and a small copy) and re-send it every few seconds,
+    /// so remember what we already show and only take a genuinely new or bigger one
+    private var sourceArtworkData: Data?
+    private var sourceArtworkWidth = 0.0
+    /// the previous song's cover stays up after a track change until the new one shows up, so
+    /// there's no flash to the placeholder in between
+    private var artworkIsStale = false
+    private var staleTask: Task<Void, Never>?
 
     func start() {
         if let demo = ProcessInfo.processInfo.environment["VELVET_DEMO"] {
@@ -191,17 +199,24 @@ final class NowPlaying {
 
         if trackKey != lastTrackKey {
             lastTrackKey = trackKey
-            catalogArtwork = nil
-            sourceArtwork = nil
+            holdArtwork()
             lookupCatalogArtwork()
             Lyrics.shared.load(title: title, artist: artist, album: album, duration: duration)
             bridge.send("refresh")
         }
 
-        if let b64 = msg["ArtworkData"] as? String, let data = Data(base64Encoded: b64), let img = NSImage(data: data) {
-            sourceArtwork = img
-            artworkTask?.cancel()
-            artworkChanged()
+        if let b64 = msg["ArtworkData"] as? String, let data = Data(base64Encoded: b64) {
+            let width = msg["ArtworkDataWidth"] as? Double ?? 0
+            let isNew = artworkIsStale || data != sourceArtworkData && width >= sourceArtworkWidth
+            if isNew, let img = NSImage(data: data) {
+                sourceArtworkData = data
+                sourceArtworkWidth = width
+                if artworkIsStale { catalogArtwork = nil }
+                endHold()
+                sourceArtwork = img
+                artworkTask?.cancel()
+                artworkChanged()
+            }
         }
     }
 
@@ -256,6 +271,8 @@ final class NowPlaying {
         title = ""; artist = ""; album = ""
         duration = 0; elapsed = 0; isPlaying = false
         sourceArtwork = nil; catalogArtwork = nil
+        sourceArtworkData = nil; sourceArtworkWidth = 0
+        endHold()
         lastTrackKey = ""
         artworkChanged()
         Lyrics.shared.clear()
@@ -267,9 +284,34 @@ final class NowPlaying {
         artworkTask = Task { [weak self] in
             guard let img = await ArtworkCatalog.lookup(title: t, artist: a, album: al) else { return }
             guard let self, !Task.isCancelled, self.title == t, self.artist == a else { return }
+            if self.artworkIsStale { self.sourceArtwork = nil }
+            self.endHold()
             self.catalogArtwork = img
             self.artworkChanged()
         }
+    }
+
+    private func holdArtwork() {
+        sourceArtworkData = nil
+        sourceArtworkWidth = 0
+        staleTask?.cancel()
+        guard artwork != nil else { return }
+        artworkIsStale = true
+        // nothing new turned up, so stop pretending the old cover belongs to this song
+        staleTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard let self, !Task.isCancelled, self.artworkIsStale else { return }
+            self.endHold()
+            self.sourceArtwork = nil
+            self.catalogArtwork = nil
+            self.artworkChanged()
+        }
+    }
+
+    private func endHold() {
+        artworkIsStale = false
+        staleTask?.cancel()
+        staleTask = nil
     }
 
     private func artworkChanged() {
