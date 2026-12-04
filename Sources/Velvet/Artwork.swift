@@ -211,20 +211,21 @@ enum TitleCleaner {
     }
 }
 
-/// artwork that crossfades when the track changes
+/// artwork that crossfades when the track changes. the new cover fades in over the old one, which
+/// stays fully opaque underneath, so the swap never dips toward transparent
 struct ArtworkImage: View {
     var image: NSImage?
     var contentMode: ContentMode = .fill
+    @State private var shown: NSImage?
+    @State private var below: NSImage?
+    @State private var reveal = 1.0
+    @State private var swaps = 0
 
     var body: some View {
         ZStack {
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: contentMode)
-                    .transition(.opacity)
-                    .id(ObjectIdentifier(image))
+            if let below { picture(below) }
+            if let shown {
+                picture(shown).opacity(reveal)
             } else {
                 Rectangle().fill(.white.opacity(0.12))
                     .overlay {
@@ -234,6 +235,26 @@ struct ArtworkImage: View {
                     }
             }
         }
-        .animation(.easeInOut(duration: 0.45), value: image.map(ObjectIdentifier.init))
+        .onAppear { shown = image }
+        .onChange(of: image.map(ObjectIdentifier.init)) {
+            below = image == nil ? nil : shown
+            shown = image
+            swaps += 1
+            guard below != nil else { return }
+            let swap = swaps
+            reveal = 0
+            withAnimation(.easeInOut(duration: 0.45)) {
+                reveal = 1
+            } completion: {
+                if swaps == swap { below = nil }
+            }
+        }
+    }
+
+    private func picture(_ img: NSImage) -> some View {
+        Image(nsImage: img)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: contentMode)
     }
 }
