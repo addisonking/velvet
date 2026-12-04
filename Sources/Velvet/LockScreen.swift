@@ -147,7 +147,7 @@ final class LockScreenController {
             p.allowsKey = preview
             p.level = preview ? .screenSaver : NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
             p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-            p.contentView = FirstMouseHostingView(rootView: LockScreenView(isMain: screen == NSScreen.artwork, onDismiss: { [weak self] in self?.hide() }))
+            p.contentView = FirstMouseHostingView(rootView: LockScreenView(isMain: screen == NSScreen.lockArtwork, onDismiss: { [weak self] in self?.hide() }))
             p.setFrame(screen.frame, display: true)
             p.alphaValue = 0
             if !preview { SkyLight.promote(p) }

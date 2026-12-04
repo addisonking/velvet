@@ -29,9 +29,11 @@ extension NSScreen {
         return CFUUIDCreateString(nil, uuid) as String
     }
 
-    /// where the artwork goes: the display picked in settings, or the menu bar display
-    @MainActor static var artwork: NSScreen? {
-        let id = Prefs.shared.artworkDisplay
-        return screens.first { !id.isEmpty && $0.displayUUID == id } ?? screens.first
+    /// where each surface's artwork goes: the display picked in settings, or the menu bar display
+    @MainActor static var desktopArtwork: NSScreen? { screen(for: Prefs.shared.desktopDisplay) }
+    @MainActor static var lockArtwork: NSScreen? { screen(for: Prefs.shared.lockDisplay) }
+
+    private static func screen(for id: String) -> NSScreen? {
+        screens.first { !id.isEmpty && $0.displayUUID == id } ?? screens.first
     }
 }

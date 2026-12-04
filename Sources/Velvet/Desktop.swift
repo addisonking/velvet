@@ -99,7 +99,7 @@ final class DesktopController {
         }
         track { [weak self] in
             guard let self else { return }
-            _ = self.prefs.artworkDisplay // move the artwork when the chosen display changes
+            _ = self.prefs.desktopDisplay // move the artwork when the chosen display changes
             self.updateArtwork(on: self.prefs.desktop && self.np.isSettled)
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -169,7 +169,7 @@ final class DesktopController {
 
     /// fixed centered window big enough for artwork + lyrics so toggling lyrics never resizes the NSWindow
     private static func artworkFrame() -> NSRect {
-        let screen = NSScreen.artwork?.frame ?? .zero
+        let screen = NSScreen.desktopArtwork?.frame ?? .zero
         let size = DesktopArtworkView.windowSize
         return NSRect(
             x: screen.midX - size.width / 2,
@@ -196,7 +196,7 @@ final class DesktopController {
 struct DesktopArtworkView: View {
     /// snapshot harness can pretend to be a different display
     static var screenWidth: CGFloat?
-    static var art: CGFloat { min(((screenWidth ?? NSScreen.artwork?.frame.width ?? 1512) * 0.338).rounded(), 600) }
+    static var art: CGFloat { min(((screenWidth ?? NSScreen.desktopArtwork?.frame.width ?? 1512) * 0.338).rounded(), 600) }
     static var radius: CGFloat { art * 0.049 }
     /// room for the card's 32pt shadow (offset 16 down) so the window edge never clips it
     static let pad: CGFloat = 96
@@ -214,7 +214,7 @@ struct DesktopArtworkView: View {
 
     var body: some View {
         // artwork size follows the chosen display's width, so re-render when it changes
-        let _ = prefs.artworkDisplay
+        let _ = prefs.desktopDisplay
         ZStack {
             if prefs.desktopLyrics {
                 LyricsView(fontSize: (Self.art * 0.056).rounded(), anchor: 0.32)

@@ -36,8 +36,10 @@ final class Prefs {
     var animatedArtwork: Bool { didSet { d.set(animatedArtwork, forKey: "animatedArtwork") } }
     var menuBar: Bool { didSet { d.set(menuBar, forKey: "menuBar") } }
     var musicOnly: Bool { didSet { d.set(musicOnly, forKey: "musicOnly") } }
-    /// display UUID for the artwork (desktop + lock screen); empty = the menu bar display
-    var artworkDisplay: String { didSet { d.set(artworkDisplay, forKey: "artworkDisplay") } }
+    /// display UUIDs for the desktop and lock screen artwork; empty = the menu bar display.
+    /// the desktop keeps the old "artworkDisplay" key so an existing pick carries over
+    var desktopDisplay: String { didSet { d.set(desktopDisplay, forKey: "artworkDisplay") } }
+    var lockDisplay: String { didSet { d.set(lockDisplay, forKey: "lockDisplay") } }
 
     /// transient: lyrics panels currently open
     var lockLyrics = false
@@ -54,7 +56,8 @@ final class Prefs {
         animatedArtwork = d.bool(forKey: "animatedArtwork")
         menuBar = d.bool(forKey: "menuBar")
         musicOnly = d.bool(forKey: "musicOnly")
-        artworkDisplay = d.string(forKey: "artworkDisplay") ?? ""
+        desktopDisplay = d.string(forKey: "artworkDisplay") ?? ""
+        lockDisplay = d.string(forKey: "lockDisplay") ?? ""
     }
 
     /// velvet lives in the menu bar, never the dock

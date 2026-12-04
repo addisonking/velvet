@@ -47,20 +47,14 @@ struct SettingsView: View {
                     Picker("Keep display awake", selection: $p.lockLinger) {
                         ForEach(LockLinger.allCases) { Text($0.title).tag($0) }
                     }
+                    displayPicker("Artwork on", selection: $p.lockDisplay)
                 }
                 Toggle("Desktop", isOn: $p.desktop)
                 if p.desktop {
                     Toggle("Animate backdrop", isOn: $p.animatedArtwork)
+                    displayPicker("Artwork on", selection: $p.desktopDisplay)
                 }
                 Toggle("Song in menu bar", isOn: $p.menuBar)
-                if NSScreen.screens.count > 1 {
-                    Picker("Artwork on", selection: $p.artworkDisplay) {
-                        Text("Main display").tag("")
-                        ForEach(NSScreen.screens, id: \.self) { screen in
-                            Text(screen.localizedName).tag(screen.displayUUID ?? "")
-                        }
-                    }
-                }
             } header: {
                 Text("Show Velvet on")
             }
@@ -90,6 +84,18 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .animation(.smooth(duration: 0.25), value: p.lockScreen)
         .animation(.smooth(duration: 0.25), value: p.desktop)
+    }
+
+    @ViewBuilder
+    private func displayPicker(_ title: String, selection: Binding<String>) -> some View {
+        if NSScreen.screens.count > 1 {
+            Picker(title, selection: selection) {
+                Text("Main display").tag("")
+                ForEach(NSScreen.screens, id: \.self) { screen in
+                    Text(screen.localizedName).tag(screen.displayUUID ?? "")
+                }
+            }
+        }
     }
 }
 
