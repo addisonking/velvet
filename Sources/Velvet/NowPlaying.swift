@@ -24,12 +24,22 @@ final class NowPlaying {
     /// MediaRemote commands the current player actually handles. nil = unknown (assume transport works)
     var commands: Set<Int>?
 
-    /// whatever the source app published. it knows the exact release, so it always wins
-    var sourceArtwork: NSImage?
-    /// itunes catalog fallback for players that publish no artwork
+    /// whatever the source app published. it knows the exact release, so it wins unless it's tiny
+    var sourceArtwork: NSImage? {
+        didSet { sourceIsSmall = sourceArtwork.map { ArtworkProcessing.pixelWidth($0) < 1000 } ?? false }
+    }
+    /// itunes catalog cover: the fallback for players that publish none, and the hi-res swap for
+    /// small player thumbnails when it's the same album
     var catalogArtwork: NSImage?
-    var artwork: NSImage? { sourceArtwork ?? catalogArtwork }
+    private var catalogMatchesAlbum = false
+    private var sourceIsSmall = false
+    var artwork: NSImage? {
+        if let catalogArtwork, catalogMatchesAlbum, sourceIsSmall { return catalogArtwork }
+        return sourceArtwork ?? catalogArtwork
+    }
     var backdropArtwork: CGImage?
+    /// local file of the album's apple music motion artwork loop, when it has one
+    var motionArtwork: URL?
     var palette = Palette.fallback
     var artworkVersion = 0
 
@@ -48,6 +58,8 @@ final class NowPlaying {
     private let bridge = MediaBridge()
     private var lastTrackKey = ""
     private var artworkTask: Task<Void, Never>?
+    private var motionTask: Task<Void, Never>?
+    private var motionAlbum = ""
     /// browsers publish each cover twice (a big and a small copy) and re-send it every few seconds,
     /// so remember what we already show and only take a genuinely new or bigger one
     private var sourceArtworkData: Data?
@@ -67,6 +79,11 @@ final class NowPlaying {
         track { [weak self] in
             _ = Prefs.shared.musicOnly
             self?.bridge.send("refresh")
+        }
+        track { [weak self] in
+            _ = Prefs.shared.motionArtwork
+            _ = Prefs.shared.lockScreen
+            self?.lookupMotionArtwork()
         }
     }
 
@@ -116,6 +133,8 @@ final class NowPlaying {
         if parts.count > 2 { sourceArtwork = NSImage(contentsOfFile: parts[2]) }
         artworkChanged()
         if parts.count <= 2 { lookupCatalogArtwork() }
+        album = env["VELVET_DEMO_ALBUM"] ?? ""
+        lookupMotionArtwork()
         Lyrics.shared.load(title: title, artist: artist, album: "", duration: 0)
     }
 
@@ -201,6 +220,7 @@ final class NowPlaying {
             lastTrackKey = trackKey
             holdArtwork()
             lookupCatalogArtwork()
+            lookupMotionArtwork()
             Lyrics.shared.load(title: title, artist: artist, album: album, duration: duration)
             bridge.send("refresh")
         }
@@ -214,7 +234,8 @@ final class NowPlaying {
                 if artworkIsStale { catalogArtwork = nil }
                 endHold()
                 sourceArtwork = img
-                artworkTask?.cancel()
+                // a small thumbnail keeps the catalog lookup going so a hi-res copy can replace it
+                if !sourceIsSmall { artworkTask?.cancel() }
                 artworkChanged()
             }
         }
@@ -270,7 +291,8 @@ final class NowPlaying {
         guard hasTrack else { return }
         title = ""; artist = ""; album = ""
         duration = 0; elapsed = 0; isPlaying = false
-        sourceArtwork = nil; catalogArtwork = nil
+        sourceArtwork = nil; catalogArtwork = nil; catalogMatchesAlbum = false
+        motionTask?.cancel(); motionArtwork = nil; motionAlbum = ""
         sourceArtworkData = nil; sourceArtworkWidth = 0
         endHold()
         lastTrackKey = ""
@@ -282,12 +304,39 @@ final class NowPlaying {
         artworkTask?.cancel()
         let t = title, a = artist, al = album
         artworkTask = Task { [weak self] in
-            guard let img = await ArtworkCatalog.lookup(title: t, artist: a, album: al) else { return }
+            guard let hit = await ArtworkCatalog.lookup(title: t, artist: a, album: al) else { return }
             guard let self, !Task.isCancelled, self.title == t, self.artist == a else { return }
             if self.artworkIsStale { self.sourceArtwork = nil }
             self.endHold()
-            self.catalogArtwork = img
+            self.catalogArtwork = hit.image
+            self.catalogMatchesAlbum = hit.albumMatched
             self.artworkChanged()
+        }
+    }
+
+    /// motion artwork is per album, so a loop keeps playing across tracks of the same record
+    private func lookupMotionArtwork() {
+        motionTask?.cancel()
+        let prefs = Prefs.shared
+        guard prefs.motionArtwork, prefs.lockScreen, hasTrack, !album.isEmpty else {
+            motionArtwork = nil
+            motionAlbum = ""
+            return
+        }
+        if album != motionAlbum { motionArtwork = nil }
+        motionAlbum = album
+        let t = title, a = artist, al = album
+        let minSide = NSScreen.lockArtwork.map { $0.frame.height * $0.backingScaleFactor * 1.04 } ?? 1500
+        motionTask = Task { [weak self] in
+            // only the album the player named, so a compilation's video never shows up by mistake
+            guard let match = await ArtworkCatalog.match(title: t, artist: a, album: al), match.albumMatched,
+                  let loop = await MotionArtwork.loop(albumID: match.albumID, minSide: minSide) else {
+                guard let self, !Task.isCancelled, self.album == al else { return }
+                self.motionArtwork = nil
+                return
+            }
+            guard let self, !Task.isCancelled, self.title == t, self.artist == a else { return }
+            if self.motionArtwork != loop { self.motionArtwork = loop }
         }
     }
 

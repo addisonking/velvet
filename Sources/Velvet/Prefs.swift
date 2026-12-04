@@ -34,6 +34,8 @@ final class Prefs {
     var lockLinger: LockLinger { didSet { d.set(lockLinger.rawValue, forKey: "lockLinger") } }
     var desktop: Bool { didSet { d.set(desktop, forKey: "desktop") } }
     var animatedArtwork: Bool { didSet { d.set(animatedArtwork, forKey: "animatedArtwork") } }
+    /// apple music's animated album covers on the lock screen, where an album has one
+    var motionArtwork: Bool { didSet { d.set(motionArtwork, forKey: "motionArtwork") } }
     var menuBar: Bool { didSet { d.set(menuBar, forKey: "menuBar") } }
     var musicOnly: Bool { didSet { d.set(musicOnly, forKey: "musicOnly") } }
     /// display UUIDs for the desktop and lock screen artwork; empty = the menu bar display.
@@ -48,12 +50,13 @@ final class Prefs {
     init() {
         d.register(defaults: [
             "lockScreen": true, "lockLinger": LockLinger.fiveMinutes.rawValue,
-            "desktop": false, "animatedArtwork": true, "menuBar": true, "musicOnly": true,
+            "desktop": false, "animatedArtwork": true, "motionArtwork": true, "menuBar": true, "musicOnly": true,
         ])
         lockScreen = d.bool(forKey: "lockScreen")
         lockLinger = LockLinger(rawValue: d.integer(forKey: "lockLinger")) ?? .fiveMinutes
         desktop = d.bool(forKey: "desktop")
         animatedArtwork = d.bool(forKey: "animatedArtwork")
+        motionArtwork = d.bool(forKey: "motionArtwork")
         menuBar = d.bool(forKey: "menuBar")
         musicOnly = d.bool(forKey: "musicOnly")
         desktopDisplay = d.string(forKey: "artworkDisplay") ?? ""

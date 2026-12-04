@@ -79,7 +79,9 @@ enum Snapshot {
         w.orderFront(nil)
         window = w
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+        // VELVET_SNAP_WAIT holds the surface up longer, e.g. to let motion artwork load or to profile it
+        let wait = Double(ProcessInfo.processInfo.environment["VELVET_SNAP_WAIT"] ?? "") ?? 3.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
             p.arguments = ["-x", "-o", "-l\(w.windowNumber)", out]

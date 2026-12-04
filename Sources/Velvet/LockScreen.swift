@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Collaboration
 import IOKit.pwr_mgt
 import SwiftUI
@@ -129,8 +130,8 @@ final class LockScreenController {
     /// renders the lock artwork ahead of time, so locking only has to put up a finished image
     private func prerender() {
         guard prefs.lockScreen, let art = np.artwork, let screen = NSScreen.lockArtwork else { return }
-        let size = screen.frame.size
-        Task { _ = await LockArtworkCache.render(art, size: size) }
+        let size = screen.frame.size, scale = screen.backingScaleFactor
+        Task { _ = await LockArtworkCache.render(art, size: size, scale: scale) }
     }
 
     private func didLock() {
@@ -221,7 +222,7 @@ struct LockScreenView: View {
 
                 // artwork only on the main display, like the desktop; other displays get the gradient
                 if isMain {
-                    LockArtwork(image: np.artwork, size: geo.size)
+                    LockArtwork(image: np.artwork, motion: np.motionArtwork, playing: !prefs.lockLyrics, size: geo.size)
                         .frame(width: w, height: h)
                         .clipped()
                         .opacity(prefs.lockLyrics ? 0 : 1)
@@ -305,16 +306,19 @@ struct LockScreenView: View {
     }
 }
 
-/// artwork fit to screen height (+4% like Canapé) in the middle, rendered through a true per-pixel
-/// CIMaskedVariableBlur on the mirrored sides, with grain that builds up along the same ramp.
+/// artwork fit to screen height (+4% like Canapé) in the middle, rendered at the display's native
+/// pixel size through a true per-pixel CIMaskedVariableBlur on the mirrored sides.
 private struct LockArtwork: View {
     var image: NSImage?
+    var motion: URL?
+    var playing: Bool
     var size: CGSize
+    @Environment(\.displayScale) private var scale
     @State private var rendered: CGImage?
 
     var body: some View {
         let w = size.width, h = size.height
-        let key = image.map { LockArtworkCache.key($0, size) } ?? ""
+        let key = image.map { LockArtworkCache.key($0, size, scale) } ?? ""
         let shown = LockArtworkCache.cached(key) ?? rendered
 
         ZStack {
@@ -333,17 +337,143 @@ private struct LockArtwork: View {
                     .clipped()
             }
 
+            // the still stays underneath, so the loop fades in over it once its first frame is up
+            if let motion {
+                MotionArtworkView(url: motion, size: size, scale: scale, playing: playing)
+                    .frame(width: w, height: h)
+                    .id(motion)
+                    .transition(.opacity)
+            }
+
             Color.black.opacity(0.06)
         }
         .frame(width: w, height: h)
         .clipped()
         .animation(.easeInOut(duration: 0.45), value: shown.map(ObjectIdentifier.init))
+        .animation(.easeInOut(duration: 0.6), value: motion)
         .task(id: key) {
             guard let image, w > 0, h > 0 else { self.rendered = nil; return }
-            let result = await LockArtworkCache.render(image, size: size)
+            let result = await LockArtworkCache.render(image, size: size, scale: scale)
             guard !Task.isCancelled else { return }
             self.rendered = result
         }
+    }
+}
+
+/// apple music motion artwork, looped, with the same mirrored and blurred sides as the still
+/// composited onto every frame, so the reflections move with the video
+private struct MotionArtworkView: NSViewRepresentable {
+    var url: URL
+    var size: CGSize
+    var scale: CGFloat
+    var playing: Bool
+
+    func makeNSView(context: Context) -> MotionPlayerView {
+        let v = MotionPlayerView()
+        v.load(url, aspect: size.width / max(size.height, 1), pixelHeight: size.height * scale)
+        return v
+    }
+
+    func updateNSView(_ v: MotionPlayerView, context: Context) {
+        v.setPlaying(playing)
+    }
+
+    static func dismantleNSView(_ v: MotionPlayerView, coordinator: ()) {
+        v.stop()
+    }
+}
+
+final class MotionPlayerView: NSView {
+    private let player = AVQueuePlayer()
+    private let playerLayer = AVPlayerLayer()
+    private var looper: AVPlayerLooper?
+    private var ready: NSKeyValueObservation?
+    private var sleepObservers: [NSObjectProtocol] = []
+    private var playing = true
+    /// a locked mac's display goes dark long before anyone unlocks it; no point decoding for nobody
+    private var screensAsleep = false
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer = CALayer()
+        player.isMuted = true
+        // the lock screen's own keep-awake setting decides this, not the video
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        playerLayer.player = player
+        playerLayer.videoGravity = .resizeAspectFill
+        playerLayer.opacity = 0
+        layer?.addSublayer(playerLayer)
+        let ws = NSWorkspace.shared.notificationCenter
+        for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.screensDidWakeNotification, false)] {
+            sleepObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.screensAsleep = asleep
+                    self?.applyRate()
+                }
+            })
+        }
+        ready = playerLayer.observe(\.isReadyForDisplay) { layer, _ in
+            DispatchQueue.main.async {
+                guard layer.isReadyForDisplay, layer.opacity == 0 else { return }
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.8
+                fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.opacity = 1
+                layer.add(fade, forKey: "fade")
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    func load(_ url: URL, aspect: CGFloat, pixelHeight: CGFloat) {
+        Task { @MainActor in
+            let asset = AVURLAsset(url: url)
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let natural = try? await track.load(.naturalSize) else { return }
+            // never composite bigger than the video itself; the layer scales the rest
+            let videoSide = min(natural.width, natural.height)
+            let composer = LockComposer(aspect: aspect, pixelHeight: min(pixelHeight, videoSide / 1.04))
+            guard let composition = try? await AVMutableVideoComposition.videoComposition(with: asset, applyingCIFiltersWithHandler: { request in
+                request.finish(with: composer.compose(request.sourceImage), context: nil)
+            }) else { return }
+            composition.renderSize = composer.bounds.size
+            let item = AVPlayerItem(asset: asset)
+            item.videoComposition = composition
+            looper = AVPlayerLooper(player: player, templateItem: item)
+            applyRate()
+        }
+    }
+
+    func setPlaying(_ on: Bool) {
+        guard on != playing else { return }
+        playing = on
+        applyRate()
+    }
+
+    private func applyRate() {
+        if playing && !screensAsleep && looper != nil { player.play() } else { player.pause() }
+    }
+
+    func stop() {
+        looper?.disableLooping()
+        looper = nil
+        player.pause()
+        player.removeAllItems()
+        ready = nil
+        sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        sleepObservers = []
     }
 }
 
@@ -352,21 +482,22 @@ private struct LockArtwork: View {
 enum LockArtworkCache {
     private static var entry: (key: String, image: CGImage)?
 
-    static func key(_ image: NSImage, _ size: CGSize) -> String {
-        "\(ObjectIdentifier(image).hashValue)-\(Int(size.width))x\(Int(size.height))"
+    static func key(_ image: NSImage, _ size: CGSize, _ scale: CGFloat) -> String {
+        "\(ObjectIdentifier(image).hashValue)-\(Int(size.width))x\(Int(size.height))@\(scale)"
     }
 
     static func cached(_ key: String) -> CGImage? {
         entry?.key == key ? entry?.image : nil
     }
 
-    static func render(_ image: NSImage, size: CGSize) async -> CGImage? {
-        let key = key(image, size)
+    static func render(_ image: NSImage, size: CGSize, scale: CGFloat) async -> CGImage? {
+        let key = key(image, size, scale)
         if let hit = cached(key) { return hit }
         guard size.width > 0, size.height > 0 else { return nil }
         let aspect = size.width / size.height
+        let pixelHeight = size.height * scale
         let result = await Task.detached(priority: .userInitiated) {
-            ArtworkProcessing.lockScreen(image, aspect: aspect)
+            ArtworkProcessing.lockScreen(image, aspect: aspect, pixelHeight: pixelHeight)
         }.value
         if let result { entry = (key, result) }
         return result
