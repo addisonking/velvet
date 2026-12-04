@@ -67,9 +67,16 @@ final class LockScreenController {
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, !self.panels.isEmpty else { return }
+                guard let self else { return }
+                self.prerender()
+                guard !self.panels.isEmpty else { return }
                 self.show(preview: self.preview)
             }
+        }
+        track { [weak self] in
+            guard let self else { return }
+            _ = (self.np.artwork, self.prefs.lockScreen, self.prefs.lockDisplay)
+            self.prerender()
         }
         track { [weak self] in
             guard let self else { return }
@@ -117,6 +124,13 @@ final class LockScreenController {
             IOPMAssertionRelease(wakeAssertion)
             wakeAssertion = 0
         }
+    }
+
+    /// renders the lock artwork ahead of time, so locking only has to put up a finished image
+    private func prerender() {
+        guard prefs.lockScreen, let art = np.artwork, let screen = NSScreen.lockArtwork else { return }
+        let size = screen.frame.size
+        Task { _ = await LockArtworkCache.render(art, size: size) }
     }
 
     private func didLock() {
@@ -297,22 +311,22 @@ private struct LockArtwork: View {
     var image: NSImage?
     var size: CGSize
     @State private var rendered: CGImage?
-    @State private var renderKey = ""
 
     var body: some View {
         let w = size.width, h = size.height
-        let key = "\(image.map { ObjectIdentifier($0).hashValue } ?? 0)-\(Int(w))x\(Int(h))"
+        let key = image.map { LockArtworkCache.key($0, size) } ?? ""
+        let shown = LockArtworkCache.cached(key) ?? rendered
 
         ZStack {
-            if let rendered {
-                Image(decorative: rendered, scale: 1)
+            if let shown {
+                Image(decorative: shown, scale: 1)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
                     .frame(width: w, height: h)
                     .clipped()
                     .transition(.opacity)
-                    .id(ObjectIdentifier(rendered))
+                    .id(ObjectIdentifier(shown))
             } else {
                 ArtworkImage(image: image)
                     .frame(width: w, height: h)
@@ -323,20 +337,40 @@ private struct LockArtwork: View {
         }
         .frame(width: w, height: h)
         .clipped()
-        .animation(.easeInOut(duration: 0.45), value: rendered.map(ObjectIdentifier.init))
+        .animation(.easeInOut(duration: 0.45), value: shown.map(ObjectIdentifier.init))
         .task(id: key) {
-            guard let image, w > 0, h > 0 else { rendered = nil; return }
-            let aspect = w / h
-            let result = await Task.detached(priority: .userInitiated) {
-                ArtworkProcessing.lockScreen(image, aspect: aspect)
-            }.value
+            guard let image, w > 0, h > 0 else { self.rendered = nil; return }
+            let result = await LockArtworkCache.render(image, size: size)
             guard !Task.isCancelled else { return }
-            rendered = result
-            renderKey = key
+            self.rendered = result
         }
     }
+}
 
+/// the latest lock artwork, kept around so a lock doesn't have to start rendering
+@MainActor
+enum LockArtworkCache {
+    private static var entry: (key: String, image: CGImage)?
 
+    static func key(_ image: NSImage, _ size: CGSize) -> String {
+        "\(ObjectIdentifier(image).hashValue)-\(Int(size.width))x\(Int(size.height))"
+    }
+
+    static func cached(_ key: String) -> CGImage? {
+        entry?.key == key ? entry?.image : nil
+    }
+
+    static func render(_ image: NSImage, size: CGSize) async -> CGImage? {
+        let key = key(image, size)
+        if let hit = cached(key) { return hit }
+        guard size.width > 0, size.height > 0 else { return nil }
+        let aspect = size.width / size.height
+        let result = await Task.detached(priority: .userInitiated) {
+            ArtworkProcessing.lockScreen(image, aspect: aspect)
+        }.value
+        if let result { entry = (key, result) }
+        return result
+    }
 }
 
 /// apple's own lock screen clock (LoginUIKit), with the user's clock font, weight and 24h settings
