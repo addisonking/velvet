@@ -259,7 +259,8 @@ struct LockScreenView: View {
                         .transition(.opacity.combined(with: .offset(x: 24)))
                 }
 
-                if SystemClock.available {
+                // the clock only goes with the artwork; other displays just get the backdrop
+                if SystemClock.available && isMain {
                     SystemClockRep().fixedSize()
                     .frame(width: w)
                     .offset(y: h * (56 / 949))
