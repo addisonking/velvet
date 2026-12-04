@@ -24,11 +24,11 @@ final class NowPlaying {
     /// MediaRemote commands the current player actually handles. nil = unknown (assume transport works)
     var commands: Set<Int>?
 
-    /// whatever the source app published
+    /// whatever the source app published. it knows the exact release, so it always wins
     var sourceArtwork: NSImage?
-    /// hi-res replacement from the itunes catalog, when we found a confident match
+    /// itunes catalog fallback for players that publish no artwork
     var catalogArtwork: NSImage?
-    var artwork: NSImage? { catalogArtwork ?? sourceArtwork }
+    var artwork: NSImage? { sourceArtwork ?? catalogArtwork }
     var blurredArtwork: CGImage?
     var palette = Palette.fallback
     var artworkVersion = 0
@@ -200,6 +200,7 @@ final class NowPlaying {
 
         if let b64 = msg["ArtworkData"] as? String, let data = Data(base64Encoded: b64), let img = NSImage(data: data) {
             sourceArtwork = img
+            artworkTask?.cancel()
             artworkChanged()
         }
     }
