@@ -48,6 +48,8 @@ struct SettingsView: View {
                         ForEach(LockLinger.allCases) { Text($0.title).tag($0) }
                     }
                     displayPicker("Artwork on", selection: $p.lockDisplay)
+                    Toggle("Animated album covers", isOn: $p.motionArtwork)
+                        .help("Plays Apple Music's motion artwork when the album has one")
                 }
                 Toggle("Desktop", isOn: $p.desktop)
                 if p.desktop {

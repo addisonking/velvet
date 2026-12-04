@@ -17,8 +17,17 @@ enum ArtworkProcessing {
     private static let context = CIContext(options: [.useSoftwareRenderer: false])
 
     static func cgImage(_ image: NSImage) -> CGImage? {
+        // the biggest bitmap, not one sized to image.size (points), which drops pixels on 144dpi files
+        if let rep = image.representations.compactMap({ $0 as? NSBitmapImageRep }).max(by: { $0.pixelsWide < $1.pixelsWide }),
+           let cg = rep.cgImage {
+            return cg
+        }
         var rect = CGRect(origin: .zero, size: image.size)
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
+    static func pixelWidth(_ image: NSImage) -> Int {
+        cgImage(image)?.width ?? 0
     }
 
     /// soft blotches of the artwork's colors for backdrops. the cover gets crushed to a tiny grid so
@@ -97,72 +106,12 @@ enum ArtworkProcessing {
         return context.createCGImage(field, from: extent)
     }
 
-    /// mirrored | sharp center | mirrored with a true per-pixel CIMaskedVariableBlur
-    /// (zero double-exposure halos from stacked blur layers)
-    static func lockScreen(_ image: NSImage, aspect: CGFloat) -> CGImage? {
+    /// `pixelHeight` is the display's real backing height, so the result is shown 1:1 instead of
+    /// getting stretched again on big or retina screens
+    static func lockScreen(_ image: NSImage, aspect: CGFloat, pixelHeight: CGFloat) -> CGImage? {
         guard let cg = cgImage(image) else { return nil }
-        let input = CIImage(cgImage: cg)
-        let side: CGFloat = min(max(input.extent.height, 1080), 1440)
-        let scale = side / min(input.extent.width, input.extent.height)
-        let scaled = input.transformed(by: .init(scaleX: scale, y: scale))
-        let cropX = (scaled.extent.width - side) / 2
-        let cropY = (scaled.extent.height - side) / 2
-        let center = scaled
-            .cropped(to: CGRect(x: scaled.extent.minX + cropX, y: scaled.extent.minY + cropY, width: side, height: side))
-            .transformed(by: .init(translationX: -(scaled.extent.minX + cropX), y: -(scaled.extent.minY + cropY)))
-
-        // match Canapé's 1.04x center scale so the mirror axis sits at ~17.4% on 16:10
-        let outH = (side / 1.04).rounded()
-        let outW = (outH * max(aspect, 1.0)).rounded()
-        let wing = ((outW - side) / 2).rounded()
-        let yOff = ((outH - side) / 2).rounded()
-        let bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
-
-        let mid = center.transformed(by: .init(translationX: wing, y: yOff))
-        var strip = mid
-        if wing > 1 {
-            let flipped = center
-                .transformed(by: .init(scaleX: -1, y: 1))
-                .transformed(by: .init(translationX: side, y: 0))
-            let left = flipped.transformed(by: .init(translationX: wing - side, y: yOff))
-            let right = flipped.transformed(by: .init(translationX: wing + side, y: yOff))
-            strip = mid.composited(over: left).composited(over: right)
-        }
-        strip = strip.cropped(to: bounds).clampedToExtent()
-
-        guard wing > 2 else { return render(strip, bounds) }
-
-        // 0 = sharp center, 1 = soft reflection. wide smootherstep, eased again near the sharp side
-        // so the defocus creeps in and the photo's own grain fades out gradually (no synthetic noise,
-        // the reference has none either).
-        let wInt = Int(outW)
-        let edge = Double(wing / outW)
-        let inner = edge + 0.18 // fully sharp inside this
-        let outer = edge        // fully soft from the mirror seam outward
-        func ramp(_ x: Int) -> Double {
-            let f = min(Double(x) / Double(wInt), Double(wInt - 1 - x) / Double(wInt))
-            let t = min(max((inner - f) / max(inner - outer, 0.001), 0), 1)
-            let s = t * t * t * (t * (t * 6 - 15) + 10)
-            return pow(s, 1.7)
-        }
-        func lineImage(_ value: (Int) -> Double) -> CIImage? {
-            var bytes = [UInt8](repeating: 0, count: wInt)
-            for x in 0..<wInt { bytes[x] = UInt8((min(max(value(x), 0), 1) * 255).rounded()) }
-            guard let provider = CGDataProvider(data: Data(bytes) as CFData),
-                  let cg = CGImage(
-                      width: wInt, height: 1, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: wInt,
-                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
-                      provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-                  ) else { return nil }
-            return CIImage(cgImage: cg).transformed(by: .init(scaleX: 1, y: outH))
-        }
-        guard let mask = lineImage(ramp) else { return render(strip, bounds) }
-        let blur = CIFilter.maskedVariableBlur()
-        blur.inputImage = strip
-        blur.mask = mask
-        blur.radius = Float(outH * 0.016) // lighter defocus keeps the reflection's contrast
-        guard let out = blur.outputImage?.cropped(to: bounds) else { return nil }
-        return render(out, bounds)
+        let composer = LockComposer(aspect: aspect, pixelHeight: pixelHeight)
+        return render(composer.compose(CIImage(cgImage: cg)), composer.bounds)
     }
 
     /// renders right now into plain memory. a deferred cgimage only runs core image when it's first
@@ -192,14 +141,44 @@ enum ArtworkProcessing {
 /// finds a high resolution cover in the itunes catalog. browsers (youtube music)
 /// usually publish small thumbnails, which look rough full screen.
 enum ArtworkCatalog {
-    private static let cache = NSCache<NSString, NSImage>()
+    final class Hit: Sendable {
+        let image: NSImage
+        /// matched the album the player told us, so it's the same release and safe to swap in
+        let albumMatched: Bool
+        init(image: NSImage, albumMatched: Bool) { self.image = image; self.albumMatched = albumMatched }
+    }
 
-    static func lookup(title: String, artist: String, album: String) async -> NSImage? {
+    /// the catalog entry for a song: its album id (shared with apple music) and cover
+    final class Match: Sendable {
+        let albumID: Int
+        let artworkURL: URL?
+        let albumMatched: Bool
+        init(albumID: Int, artworkURL: URL?, albumMatched: Bool) {
+            self.albumID = albumID; self.artworkURL = artworkURL; self.albumMatched = albumMatched
+        }
+    }
+
+    private static let cache = NSCache<NSString, Hit>()
+    private static let matches = NSCache<NSString, Match>()
+
+    static func lookup(title: String, artist: String, album: String) async -> Hit? {
+        guard let match = await match(title: title, artist: artist, album: album),
+              let url = match.artworkURL else { return nil }
+        let key = url.absoluteString as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let img = NSImage(data: data) else { return nil }
+        let hit = Hit(image: img, albumMatched: match.albumMatched)
+        cache.setObject(hit, forKey: key)
+        return hit
+    }
+
+    static func match(title: String, artist: String, album: String) async -> Match? {
         let cleanTitle = TitleCleaner.title(title)
         let cleanArtist = TitleCleaner.artist(artist)
         guard !cleanTitle.isEmpty, !cleanArtist.isEmpty else { return nil }
         let key = "\(cleanTitle)|\(cleanArtist)|\(album)" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
+        if let hit = matches.object(forKey: key) { return hit }
 
         var comps = URLComponents(string: "https://itunes.apple.com/search")!
         comps.queryItems = [
@@ -225,16 +204,17 @@ enum ArtworkCatalog {
         }
         // the top hit for a well-known song is often a compilation, so when the player told us the
         // album, only take that album's cover and otherwise keep the one the player published
-        let match = wantAlbum.isEmpty ? songs.first : songs.first { r in
+        let found = wantAlbum.isEmpty ? songs.first : songs.first { r in
             let c = TitleCleaner.normalize(TitleCleaner.album(r["collectionName"] as? String ?? ""))
             return !c.isEmpty && (c == wantAlbum || c.hasPrefix(wantAlbum) || wantAlbum.hasPrefix(c))
         }
-        guard let art = match?["artworkUrl100"] as? String,
-              let big = URL(string: art.replacingOccurrences(of: "100x100bb", with: "1600x1600bb")),
-              let (imgData, _) = try? await URLSession.shared.data(from: big),
-              let img = NSImage(data: imgData) else { return nil }
-        cache.setObject(img, forKey: key)
-        return img
+        guard let found, let albumID = found["collectionId"] as? Int else { return nil }
+        let art = (found["artworkUrl100"] as? String).flatMap {
+            URL(string: $0.replacingOccurrences(of: "100x100bb", with: "3000x3000bb"))
+        }
+        let match = Match(albumID: albumID, artworkURL: art, albumMatched: !wantAlbum.isEmpty)
+        matches.setObject(match, forKey: key)
+        return match
     }
 }
 
@@ -316,5 +296,81 @@ struct ArtworkImage: View {
             .resizable()
             .interpolation(.high)
             .aspectRatio(contentMode: contentMode)
+    }
+}
+
+/// mirrored | sharp center | mirrored with a true per-pixel CIMaskedVariableBlur
+/// (zero double-exposure halos from stacked blur layers). the geometry and blur mask only depend on
+/// the screen, so one composer is built per screen and reused for every frame of motion artwork.
+struct LockComposer: @unchecked Sendable {
+    let side: CGFloat
+    let bounds: CGRect
+    private let wing: CGFloat
+    private let yOff: CGFloat
+    private let mask: CIImage?
+    private let radius: Float
+
+    init(aspect: CGFloat, pixelHeight: CGFloat) {
+        side = (min(max(pixelHeight, 1080), 3456) * 1.04).rounded()
+        // match Canapé's 1.04x center scale so the mirror axis sits at ~17.4% on 16:10
+        let outH = (side / 1.04).rounded()
+        let outW = (outH * max(aspect, 1.0)).rounded()
+        wing = ((outW - side) / 2).rounded()
+        yOff = ((outH - side) / 2).rounded()
+        bounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+        radius = Float(outH * 0.016) // lighter defocus keeps the reflection's contrast
+        mask = wing > 2 ? Self.mask(width: Int(outW), height: outH, wing: wing) : nil
+    }
+
+    func compose(_ input: CIImage) -> CIImage {
+        let scale = side / min(input.extent.width, input.extent.height)
+        let scaled = input.transformed(by: .init(scaleX: scale, y: scale))
+        let cropX = (scaled.extent.width - side) / 2
+        let cropY = (scaled.extent.height - side) / 2
+        let center = scaled
+            .cropped(to: CGRect(x: scaled.extent.minX + cropX, y: scaled.extent.minY + cropY, width: side, height: side))
+            .transformed(by: .init(translationX: -(scaled.extent.minX + cropX), y: -(scaled.extent.minY + cropY)))
+
+        let mid = center.transformed(by: .init(translationX: wing, y: yOff))
+        var strip = mid
+        if wing > 1 {
+            let flipped = center
+                .transformed(by: .init(scaleX: -1, y: 1))
+                .transformed(by: .init(translationX: side, y: 0))
+            let left = flipped.transformed(by: .init(translationX: wing - side, y: yOff))
+            let right = flipped.transformed(by: .init(translationX: wing + side, y: yOff))
+            strip = mid.composited(over: left).composited(over: right)
+        }
+        strip = strip.cropped(to: bounds).clampedToExtent()
+
+        guard let mask else { return strip.cropped(to: bounds) }
+        let blur = CIFilter.maskedVariableBlur()
+        blur.inputImage = strip
+        blur.mask = mask
+        blur.radius = radius
+        return (blur.outputImage ?? strip).cropped(to: bounds)
+    }
+
+    /// 0 = sharp center, 1 = soft reflection. wide smootherstep, eased again near the sharp side
+    /// so the defocus creeps in and the photo's own grain fades out gradually (no synthetic noise,
+    /// the reference has none either).
+    private static func mask(width wInt: Int, height outH: CGFloat, wing: CGFloat) -> CIImage? {
+        let edge = Double(wing) / Double(wInt)
+        let inner = edge + 0.18 // fully sharp inside this
+        let outer = edge        // fully soft from the mirror seam outward
+        var bytes = [UInt8](repeating: 0, count: wInt)
+        for x in 0..<wInt {
+            let f = min(Double(x) / Double(wInt), Double(wInt - 1 - x) / Double(wInt))
+            let t = min(max((inner - f) / max(inner - outer, 0.001), 0), 1)
+            let s = pow(t * t * t * (t * (t * 6 - 15) + 10), 1.7)
+            bytes[x] = UInt8((min(max(s, 0), 1) * 255).rounded())
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let cg = CGImage(
+                  width: wInt, height: 1, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: wInt,
+                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { return nil }
+        return CIImage(cgImage: cg).transformed(by: .init(scaleX: 1, y: outH))
     }
 }
