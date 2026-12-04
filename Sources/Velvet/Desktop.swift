@@ -92,7 +92,7 @@ final class DesktopController {
     init() {
         track { [weak self] in
             guard let self else { return }
-            let on = self.prefs.desktop && self.np.hasTrack
+            let on = self.prefs.desktop && self.np.isSettled
             let img = self.np.blurredArtwork
             let animated = self.prefs.animatedArtwork
             self.updateBackdrops(on: on, image: img, animated: animated)
@@ -100,14 +100,14 @@ final class DesktopController {
         track { [weak self] in
             guard let self else { return }
             _ = self.prefs.artworkDisplay // move the artwork when the chosen display changes
-            self.updateArtwork(on: self.prefs.desktop && self.np.hasTrack)
+            self.updateArtwork(on: self.prefs.desktop && self.np.isSettled)
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.backdrops.forEach { $0.orderOut(nil) }
                 self.backdrops = []
-                self.updateBackdrops(on: self.prefs.desktop && self.np.hasTrack, image: self.np.blurredArtwork, animated: self.prefs.animatedArtwork)
+                self.updateBackdrops(on: self.prefs.desktop && self.np.isSettled, image: self.np.blurredArtwork, animated: self.prefs.animatedArtwork)
                 self.artwork?.setFrame(Self.artworkFrame(), display: true)
             }
         }

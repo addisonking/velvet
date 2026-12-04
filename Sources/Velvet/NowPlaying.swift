@@ -34,6 +34,10 @@ final class NowPlaying {
     var artworkVersion = 0
 
     var hasTrack: Bool { !title.isEmpty }
+    /// a track that has stuck around for a moment. sites like x publish short-lived sessions as
+    /// videos autoplay and get scrolled away, which would flash the desktop backdrop otherwise
+    var isSettled = false
+    private var settleTask: Task<Void, Never>?
     var trackKey: String { "\(title)\u{1f}\(artist)" }
 
     var appName: String? {
@@ -100,6 +104,7 @@ final class NowPlaying {
         elapsed = Double(env["VELVET_DEMO_AT"] ?? "") ?? 58
         timestamp = .now
         isPlaying = true
+        isSettled = true
         if parts.count > 2 { sourceArtwork = NSImage(contentsOfFile: parts[2]) }
         artworkChanged()
         if parts.count <= 2 { lookupCatalogArtwork() }
@@ -177,6 +182,8 @@ final class NowPlaying {
         bundleID = newBundle
         if let c = msg["commands"] as? [Int] { commands = Set(c) }
 
+        settle()
+
         if let e = msg["ElapsedTime"] as? Double {
             let ts = (msg["Timestamp"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? now
             syncClock(elapsed: e, at: ts, now: now, predicted: predicted, wasPlaying: wasPlaying, isNewTrack: isNewTrack)
@@ -230,7 +237,20 @@ final class NowPlaying {
         return false
     }
 
+    private func settle() {
+        guard !isSettled, settleTask == nil else { return }
+        settleTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled else { return }
+            self.settleTask = nil
+            if self.hasTrack { self.isSettled = true }
+        }
+    }
+
     private func clear() {
+        settleTask?.cancel()
+        settleTask = nil
+        if isSettled { isSettled = false }
         guard hasTrack else { return }
         title = ""; artist = ""; album = ""
         duration = 0; elapsed = 0; isPlaying = false
