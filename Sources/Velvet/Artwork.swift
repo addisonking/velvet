@@ -138,7 +138,7 @@ enum ArtworkCatalog {
         let cleanTitle = TitleCleaner.title(title)
         let cleanArtist = TitleCleaner.artist(artist)
         guard !cleanTitle.isEmpty, !cleanArtist.isEmpty else { return nil }
-        let key = "\(cleanTitle)|\(cleanArtist)" as NSString
+        let key = "\(cleanTitle)|\(cleanArtist)|\(album)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
 
         var comps = URLComponents(string: "https://itunes.apple.com/search")!
@@ -146,7 +146,7 @@ enum ArtworkCatalog {
             .init(name: "term", value: "\(cleanArtist) \(cleanTitle)"),
             .init(name: "media", value: "music"),
             .init(name: "entity", value: "song"),
-            .init(name: "limit", value: "10"),
+            .init(name: "limit", value: "25"),
         ]
         guard let url = comps.url,
               let (data, _) = try? await URLSession.shared.data(from: url),
@@ -155,12 +155,19 @@ enum ArtworkCatalog {
 
         let want = TitleCleaner.normalize(cleanTitle)
         let wantArtist = TitleCleaner.normalize(cleanArtist)
-        let match = results.first { r in
+        let wantAlbum = TitleCleaner.normalize(TitleCleaner.album(album))
+        let songs = results.filter { r in
             let t = TitleCleaner.normalize(TitleCleaner.title(r["trackName"] as? String ?? ""))
             let a = TitleCleaner.normalize(r["artistName"] as? String ?? "")
             let titleOK = t == want || t.hasPrefix(want) || want.hasPrefix(t)
             let artistOK = a.contains(wantArtist) || wantArtist.contains(a)
             return titleOK && artistOK
+        }
+        // the top hit for a well-known song is often a compilation, so when the player told us the
+        // album, only take that album's cover and otherwise keep the one the player published
+        let match = wantAlbum.isEmpty ? songs.first : songs.first { r in
+            let c = TitleCleaner.normalize(TitleCleaner.album(r["collectionName"] as? String ?? ""))
+            return !c.isEmpty && (c == wantAlbum || c.hasPrefix(wantAlbum) || wantAlbum.hasPrefix(c))
         }
         guard let art = match?["artworkUrl100"] as? String,
               let big = URL(string: art.replacingOccurrences(of: "100x100bb", with: "1600x1600bb")),
@@ -182,6 +189,12 @@ enum TitleCleaner {
         var t = s
         for p in junk { t = t.replacingOccurrences(of: p, with: "", options: [.regularExpression, .caseInsensitive]) }
         return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// "Aja (Remastered 2019)" -> "Aja"
+    static func album(_ s: String) -> String {
+        s.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
     }
 
     static func artist(_ s: String) -> String {
