@@ -130,7 +130,7 @@ enum ArtworkProcessing {
         }
         strip = strip.cropped(to: bounds).clampedToExtent()
 
-        guard wing > 2 else { return context.createCGImage(strip, from: bounds) }
+        guard wing > 2 else { return render(strip, bounds) }
 
         // 0 = sharp center, 1 = soft reflection. wide smootherstep, eased again near the sharp side
         // so the defocus creeps in and the photo's own grain fades out gradually (no synthetic noise,
@@ -156,13 +156,19 @@ enum ArtworkProcessing {
                   ) else { return nil }
             return CIImage(cgImage: cg).transformed(by: .init(scaleX: 1, y: outH))
         }
-        guard let mask = lineImage(ramp) else { return context.createCGImage(strip, from: bounds) }
+        guard let mask = lineImage(ramp) else { return render(strip, bounds) }
         let blur = CIFilter.maskedVariableBlur()
         blur.inputImage = strip
         blur.mask = mask
         blur.radius = Float(outH * 0.016) // lighter defocus keeps the reflection's contrast
         guard let out = blur.outputImage?.cropped(to: bounds) else { return nil }
-        return context.createCGImage(out, from: bounds)
+        return render(out, bounds)
+    }
+
+    /// renders right now into plain memory. a deferred cgimage only runs core image when it's first
+    /// drawn, which for the lock screen means mid-lock, where the tiled render can get cut off halfway
+    private static func render(_ image: CIImage, _ rect: CGRect) -> CGImage? {
+        context.createCGImage(image, from: rect, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB), deferred: false)
     }
 
     static func palette(_ image: NSImage) -> Palette {
