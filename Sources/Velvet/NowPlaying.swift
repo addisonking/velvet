@@ -29,7 +29,7 @@ final class NowPlaying {
     /// itunes catalog fallback for players that publish no artwork
     var catalogArtwork: NSImage?
     var artwork: NSImage? { sourceArtwork ?? catalogArtwork }
-    var blurredArtwork: CGImage?
+    var backdropArtwork: CGImage?
     var palette = Palette.fallback
     var artworkVersion = 0
 
@@ -275,17 +275,17 @@ final class NowPlaying {
     private func artworkChanged() {
         artworkVersion += 1
         guard let art = artwork else {
-            blurredArtwork = nil
+            backdropArtwork = nil
             palette = .fallback
             return
         }
         let version = artworkVersion
         Task.detached(priority: .userInitiated) {
-            let blurred = ArtworkProcessing.blurred(art)
+            let field = ArtworkProcessing.colorField(art)
             let palette = ArtworkProcessing.palette(art)
             await MainActor.run {
                 guard NowPlaying.shared.artworkVersion == version else { return }
-                NowPlaying.shared.blurredArtwork = blurred
+                NowPlaying.shared.backdropArtwork = field
                 NowPlaying.shared.palette = palette
             }
         }

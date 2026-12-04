@@ -4,36 +4,73 @@ import SwiftUI
 
 // MARK: backdrop
 
-/// slowly drifting blurred artwork, animated entirely by core animation so it costs ~nothing
+/// slowly drifting blotches of the artwork's colors under a glassy sheen, animated entirely by
+/// core animation so it costs ~nothing
 final class BackdropView: NSView {
     private let base = CALayer()
-    private let blobs = (0..<3).map { _ in CALayer() }
+    private let blobs = (0..<4).map { _ in CALayer() }
     private let dim = CALayer()
+    private let sheen = CAGradientLayer()
+    private let glint = CAGradientLayer()
+    private let grain = CALayer()
     private let vignette = CAGradientLayer()
+
+    /// center, size (fraction of the long side), corner of the field it carries, drift radius, spin and drift periods
+    private static let blobSpecs: [(center: CGPoint, size: CGFloat, patch: CGPoint, drift: CGFloat, spin: CFTimeInterval, wander: CFTimeInterval)] = [
+        (CGPoint(x: 0.22, y: 0.75), 0.85, CGPoint(x: 0, y: 0.5), 0.2, 34, 19),
+        (CGPoint(x: 0.8, y: 0.28), 0.8, CGPoint(x: 0.5, y: 0), 0.22, 41, 23),
+        (CGPoint(x: 0.6, y: 0.62), 0.7, CGPoint(x: 0.5, y: 0.5), 0.18, 29, 17),
+        (CGPoint(x: 0.3, y: 0.25), 0.65, CGPoint(x: 0, y: 0), 0.24, 47, 26),
+    ]
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        base.contentsGravity = .resizeAspectFill
+        base.contentsGravity = .resize
         layer?.addSublayer(base)
-        for b in blobs {
-            b.contentsGravity = .resizeAspectFill
-            b.opacity = 0.5
+        for (b, spec) in zip(blobs, Self.blobSpecs) {
+            b.contentsGravity = .resize
+            b.opacity = 0.9
+            // each blob carries one corner of the field, so it's a distinct patch of color drifting over the rest
+            b.contentsRect = CGRect(origin: spec.patch, size: CGSize(width: 0.5, height: 0.5))
             let mask = CAGradientLayer()
             mask.type = .radial
-            mask.colors = [NSColor.black.cgColor, NSColor.black.withAlphaComponent(0.6).cgColor, NSColor.clear.cgColor]
-            mask.locations = [0, 0.45, 1]
+            mask.colors = [NSColor.black.cgColor, NSColor.black.withAlphaComponent(0.55).cgColor, NSColor.clear.cgColor]
+            mask.locations = [0, 0.4, 1]
             mask.startPoint = CGPoint(x: 0.5, y: 0.5)
             mask.endPoint = CGPoint(x: 1, y: 1)
             b.mask = mask
             layer?.addSublayer(b)
         }
-        dim.backgroundColor = NSColor.black.withAlphaComponent(0.42).cgColor
+        dim.backgroundColor = NSColor.black.withAlphaComponent(0.2).cgColor
         layer?.addSublayer(dim)
+
+        // soft light falling from the top, like looking through frosted glass
+        sheen.colors = [NSColor.white.withAlphaComponent(0.09).cgColor, NSColor.white.withAlphaComponent(0.02).cgColor, NSColor.clear.cgColor]
+        sheen.locations = [0, 0.35, 0.7]
+        sheen.startPoint = CGPoint(x: 0.3, y: 1)
+        sheen.endPoint = CGPoint(x: 0.5, y: 0)
+        layer?.addSublayer(sheen)
+
+        // a faint pool of light that drifts across slowly, like a reflection moving over glass
+        glint.type = .radial
+        glint.colors = [NSColor.white.withAlphaComponent(0.12).cgColor, NSColor.white.withAlphaComponent(0.04).cgColor, NSColor.clear.cgColor]
+        glint.locations = [0, 0.4, 1]
+        glint.startPoint = CGPoint(x: 0.5, y: 0.5)
+        glint.endPoint = CGPoint(x: 1, y: 1)
+        layer?.addSublayer(glint)
+
+        // fine grain gives the glass some tooth and hides banding in the big gradients
+        if let noise = Self.noise {
+            grain.backgroundColor = NSColor(patternImage: noise).cgColor
+        }
+        grain.opacity = 0.04
+        layer?.addSublayer(grain)
+
         vignette.type = .radial
-        vignette.colors = [NSColor.clear.cgColor, NSColor.black.withAlphaComponent(0.22).cgColor]
-        vignette.locations = [0.45, 1.0]
+        vignette.colors = [NSColor.clear.cgColor, NSColor.black.withAlphaComponent(0.28).cgColor]
+        vignette.locations = [0.4, 1.0]
         vignette.startPoint = CGPoint(x: 0.5, y: 0.5)
         vignette.endPoint = CGPoint(x: 1, y: 1)
         layer?.addSublayer(vignette)
@@ -41,21 +78,40 @@ final class BackdropView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private static let noise: NSImage? = {
+        let side = 192
+        var bytes = (0..<side * side).map { _ in UInt8.random(in: 0...255) }
+        guard let provider = CGDataProvider(data: Data(bytes: &bytes, count: bytes.count) as CFData),
+              let cg = CGImage(
+                  width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: side,
+                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else { return nil }
+        // half point size so each noise pixel lands on one retina pixel
+        return NSImage(cgImage: cg, size: NSSize(width: side / 2, height: side / 2))
+    }()
+
     override func layout() {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        base.frame = bounds
+        let long = max(bounds.width, bounds.height)
+        // the field is square, so overscan it to cover the screen without stretching
+        base.frame = CGRect(x: bounds.midX - long / 2, y: bounds.midY - long / 2, width: long, height: long)
         dim.frame = bounds
+        sheen.frame = bounds
+        grain.frame = bounds
         vignette.frame = bounds
-        let side = max(bounds.width, bounds.height) * 1.25
-        let centers = [CGPoint(x: 0.22, y: 0.75), CGPoint(x: 0.8, y: 0.3), CGPoint(x: 0.55, y: 0.55)]
-        for (i, b) in blobs.enumerated() {
-            b.bounds = CGRect(x: 0, y: 0, width: side * (1 - CGFloat(i) * 0.15), height: side * (1 - CGFloat(i) * 0.15))
-            b.position = CGPoint(x: bounds.width * centers[i].x, y: bounds.height * centers[i].y)
+        glint.bounds = CGRect(x: 0, y: 0, width: long * 0.8, height: long * 0.55)
+        glint.position = CGPoint(x: bounds.width * 0.3, y: bounds.height * 0.85)
+        for (b, spec) in zip(blobs, Self.blobSpecs) {
+            let side = long * spec.size
+            b.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            b.position = CGPoint(x: bounds.width * spec.center.x, y: bounds.height * spec.center.y)
             b.mask?.frame = b.bounds
         }
         CATransaction.commit()
+        if blobs.first?.animation(forKey: "spin") != nil { startMotion() }
     }
 
     func update(image: CGImage?, animated: Bool) {
@@ -66,19 +122,56 @@ final class BackdropView: NSView {
         base.contents = image
         for b in blobs { b.contents = animated ? image : nil }
 
-        let durations: [CFTimeInterval] = [70, 95, 120]
-        for (i, b) in blobs.enumerated() {
-            if animated, b.animation(forKey: "spin") == nil {
+        if !animated {
+            (blobs + [glint]).forEach { $0.removeAllAnimations() }
+        } else if blobs.first?.animation(forKey: "spin") == nil {
+            startMotion()
+        }
+    }
+
+    /// slow spin, a lazy elliptical wander and a gentle breath per blob, all out of phase
+    private func startMotion() {
+        let long = max(bounds.width, bounds.height)
+        for (i, (b, spec)) in zip(blobs, Self.blobSpecs).enumerated() {
+            if b.animation(forKey: "spin") == nil {
                 let spin = CABasicAnimation(keyPath: "transform.rotation.z")
                 spin.fromValue = 0
                 spin.toValue = (i % 2 == 0 ? 1 : -1) * Double.pi * 2
-                spin.duration = durations[i]
+                spin.duration = spec.spin
                 spin.repeatCount = .infinity
                 b.add(spin, forKey: "spin")
-            } else if !animated {
-                b.removeAllAnimations()
+
+                let breathe = CABasicAnimation(keyPath: "transform.scale")
+                breathe.fromValue = 0.85
+                breathe.toValue = 1.2
+                breathe.duration = spec.wander * 0.45
+                breathe.autoreverses = true
+                breathe.repeatCount = .infinity
+                breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                breathe.timeOffset = Double(i) * 3
+                b.add(breathe, forKey: "breathe")
             }
+
+            // the wander path depends on the view size, so it's rebuilt on layout
+            let r = long * spec.drift
+            let path = CGPath(ellipseIn: CGRect(x: b.position.x - r, y: b.position.y - r * 0.7, width: r * 2, height: r * 1.4), transform: nil)
+            let wander = CAKeyframeAnimation(keyPath: "position")
+            wander.path = path
+            wander.calculationMode = .paced
+            wander.duration = spec.wander
+            wander.repeatCount = .infinity
+            wander.timeOffset = Double(i) * 5
+            b.add(wander, forKey: "wander")
         }
+
+        let sweep = CABasicAnimation(keyPath: "position")
+        sweep.fromValue = CGPoint(x: bounds.width * 0.2, y: bounds.height * 0.88)
+        sweep.toValue = CGPoint(x: bounds.width * 0.8, y: bounds.height * 0.7)
+        sweep.duration = 16
+        sweep.autoreverses = true
+        sweep.repeatCount = .infinity
+        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        glint.add(sweep, forKey: "sweep")
     }
 }
 
@@ -93,7 +186,7 @@ final class DesktopController {
         track { [weak self] in
             guard let self else { return }
             let on = self.prefs.desktop && self.np.isSettled
-            let img = self.np.blurredArtwork
+            let img = self.np.backdropArtwork
             let animated = self.prefs.animatedArtwork
             self.updateBackdrops(on: on, image: img, animated: animated)
         }
@@ -107,7 +200,7 @@ final class DesktopController {
                 guard let self else { return }
                 self.backdrops.forEach { $0.orderOut(nil) }
                 self.backdrops = []
-                self.updateBackdrops(on: self.prefs.desktop && self.np.isSettled, image: self.np.blurredArtwork, animated: self.prefs.animatedArtwork)
+                self.updateBackdrops(on: self.prefs.desktop && self.np.isSettled, image: self.np.backdropArtwork, animated: self.prefs.animatedArtwork)
                 self.artwork?.setFrame(Self.artworkFrame(), display: true)
             }
         }
@@ -277,7 +370,7 @@ struct BackdropRep: View {
     let np = NowPlaying.shared
 
     var body: some View {
-        BackdropNSView(image: np.blurredArtwork, animated: animated)
+        BackdropNSView(image: np.backdropArtwork, animated: animated)
     }
 }
 
