@@ -198,7 +198,8 @@ struct DesktopArtworkView: View {
     static var screenWidth: CGFloat?
     static var art: CGFloat { min(((screenWidth ?? NSScreen.artwork?.frame.width ?? 1512) * 0.338).rounded(), 600) }
     static var radius: CGFloat { art * 0.049 }
-    static let pad: CGFloat = 40
+    /// room for the card's 32pt shadow (offset 16 down) so the window edge never clips it
+    static let pad: CGFloat = 96
     static var gap: CGFloat { (art * 0.095).rounded() }
     static var lyricsWidth: CGFloat { (art * 0.92).rounded() }
 
