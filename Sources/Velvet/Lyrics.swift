@@ -234,14 +234,15 @@ enum LRC {
         for (i, entry) in raw.enumerated() {
             let (start, body) = entry
             let nextStart = i + 1 < raw.count ? raw[i + 1].0 : start + 6
+            let hasExplicitEnd = i + 1 < raw.count && raw[i + 1].1.isEmpty
             guard !body.isEmpty else { continue }
-            let (plain, words) = splitWords(body, start: start, end: nextStart)
+            let (plain, words) = splitWords(body, start: start, end: nextStart, hasExplicitEnd: hasExplicitEnd)
             out.append(LyricLine(id: out.count, start: start, end: nextStart, text: plain, words: words))
         }
         return out
     }
 
-    private static func splitWords(_ body: String, start: Double, end: Double) -> (String, [LyricWord]) {
+    private static func splitWords(_ body: String, start: Double, end: Double, hasExplicitEnd: Bool) -> (String, [LyricWord]) {
         let ns = body as NSString
         let stamps = wordStamp.matches(in: body, range: NSRange(location: 0, length: ns.length))
         if !stamps.isEmpty {
@@ -258,10 +259,13 @@ enum LRC {
             return (words.map(\.text).joined(separator: " "), words)
         }
 
-        // no word timing: spread the line across a natural singing duration
+        // no word timing: follow the line's actual gap so slow hooks/ballads don't rush at rap speed,
+        // while still capping unmarked long instrumental breaks
         let pieces = body.split(separator: " ").map(String.init)
         let chars = Double(pieces.reduce(0) { $0 + $1.count + 1 })
-        let sung = min((end - start) * 0.94, max(1.0, chars * 0.068 + 0.38))
+        let span = max(0, end - start)
+        let cap = hasExplicitEnd ? 12.0 : max(1.2, chars * 0.24 + 1.4)
+        let sung = min(span * (hasExplicitEnd ? 0.92 : 0.90), cap)
         var t = start
         let words = pieces.map { p -> LyricWord in
             let d = sung * Double(p.count + 1) / max(chars, 1)
@@ -283,8 +287,8 @@ struct LyricsView: View {
     let lyrics = Lyrics.shared
     @State private var current: Int?
 
-    /// slight lead to cover scroll rise without rushing ahead of the vocal
-    fileprivate static let syncLead: Double = 0.15
+    /// slight lead for line scroll rise only; word sweep runs on the unshifted clock
+    fileprivate static let syncLead: Double = 0.12
 
     private func syncCurrent(at date: Date = .now) {
         let next = lyrics.index(at: np.position(at: date) + Self.syncLead)
@@ -475,7 +479,7 @@ private struct ActiveLyricLine: View {
         let glowPad: CGFloat = 10
         let _ = (np.elapsed, np.timestamp, np.isPlaying, np.rate)
         TimelineView(.animation(minimumInterval: 1 / 60, paused: !np.isPlaying || np.rate <= 0)) { ctx in
-            let t = np.position(at: ctx.date) + LyricsView.syncLead
+            let t = np.position(at: ctx.date)
             let liftMax = fontSize * 0.05
             Canvas(opaque: false, rendersAsynchronously: false) { gctx, _ in
                 for item in measured.placed {
