@@ -4,16 +4,18 @@ import SwiftUI
 
 // MARK: backdrop
 
-/// slowly drifting blotches of the artwork's colors under a glassy sheen, animated entirely by
-/// core animation so it costs ~nothing
+/// slowly drifting blotches of the artwork's colors under a glassy sheen.
+/// renders the animated blobs inside a compact low-res rasterized container (~240px)
+/// scaled smoothly by WindowServer so 5K/multi-monitor GPU fill rate drops ~50-100x.
 final class BackdropView: NSView {
+    private let field = CALayer()
     private let base = CALayer()
     private let blobs = (0..<4).map { _ in CALayer() }
-    private let dim = CALayer()
-    private let sheen = CAGradientLayer()
     private let glint = CAGradientLayer()
+    private let overlay = CALayer()
     private let grain = CALayer()
-    private let vignette = CAGradientLayer()
+    private var sleepObservers: [NSObjectProtocol] = []
+    private var fieldSize = CGSize(width: 240, height: 135)
 
     /// center, size (fraction of the long side), corner of the field it carries, drift radius, spin and drift periods
     private static let blobSpecs: [(center: CGPoint, size: CGFloat, patch: CGPoint, drift: CGFloat, spin: CFTimeInterval, wander: CFTimeInterval)] = [
@@ -27,8 +29,16 @@ final class BackdropView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+
+        // low-res rasterized container for all animated color blotches (bilinear-upscaled on GPU)
+        field.shouldRasterize = true
+        field.rasterizationScale = 1
+        field.magnificationFilter = .linear
+        field.masksToBounds = true
+        layer?.addSublayer(field)
+
         base.contentsGravity = .resize
-        layer?.addSublayer(base)
+        field.addSublayer(base)
         for (b, spec) in zip(blobs, Self.blobSpecs) {
             b.contentsGravity = .resize
             b.opacity = 0.9
@@ -41,17 +51,8 @@ final class BackdropView: NSView {
             mask.startPoint = CGPoint(x: 0.5, y: 0.5)
             mask.endPoint = CGPoint(x: 1, y: 1)
             b.mask = mask
-            layer?.addSublayer(b)
+            field.addSublayer(b)
         }
-        dim.backgroundColor = NSColor.black.withAlphaComponent(0.2).cgColor
-        layer?.addSublayer(dim)
-
-        // soft light falling from the top, like looking through frosted glass
-        sheen.colors = [NSColor.white.withAlphaComponent(0.09).cgColor, NSColor.white.withAlphaComponent(0.02).cgColor, NSColor.clear.cgColor]
-        sheen.locations = [0, 0.35, 0.7]
-        sheen.startPoint = CGPoint(x: 0.3, y: 1)
-        sheen.endPoint = CGPoint(x: 0.5, y: 0)
-        layer?.addSublayer(sheen)
 
         // a faint pool of light that drifts across slowly, like a reflection moving over glass
         glint.type = .radial
@@ -59,7 +60,12 @@ final class BackdropView: NSView {
         glint.locations = [0, 0.4, 1]
         glint.startPoint = CGPoint(x: 0.5, y: 0.5)
         glint.endPoint = CGPoint(x: 1, y: 1)
-        layer?.addSublayer(glint)
+        field.addSublayer(glint)
+
+        // single pre-baked static overlay combining dim + top sheen + vignette (1 quad instead of 3 gradient layers)
+        overlay.contents = Self.staticOverlay
+        overlay.contentsGravity = .resize
+        layer?.addSublayer(overlay)
 
         // fine grain gives the glass some tooth and hides banding in the big gradients
         if let noise = Self.noise {
@@ -68,20 +74,77 @@ final class BackdropView: NSView {
         grain.opacity = 0.04
         layer?.addSublayer(grain)
 
-        vignette.type = .radial
-        vignette.colors = [NSColor.clear.cgColor, NSColor.black.withAlphaComponent(0.28).cgColor]
-        vignette.locations = [0.4, 1.0]
-        vignette.startPoint = CGPoint(x: 0.5, y: 0.5)
-        vignette.endPoint = CGPoint(x: 1, y: 1)
-        layer?.addSublayer(vignette)
+        // freeze animations while displays are asleep so dark screens draw 0W GPU
+        let ws = NSWorkspace.shared.notificationCenter
+        for (name, speed) in [(NSWorkspace.screensDidSleepNotification, Float(0)), (NSWorkspace.screensDidWakeNotification, Float(1))] {
+            sleepObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.field.speed = speed
+                }
+            })
+        }
+    }
+
+    deinit {
+        sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// pre-baked 256x256 static dim (0.20) + top-down glass sheen + radial vignette
+    private static let staticOverlay: CGImage? = {
+        let s = 256
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(
+            data: nil, width: s, height: s, bitsPerComponent: 8, bytesPerRow: s * 4,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: s, height: s)
+        // dim
+        ctx.setFillColor(CGColor(colorSpace: space, components: [0, 0, 0, 0.20])!)
+        ctx.fill(rect)
+        // sheen (top-left to lower-mid; CGContext y=0 is bottom, matching CALayer)
+        if let grad = CGGradient(
+            colorsSpace: space,
+            colors: [
+                CGColor(colorSpace: space, components: [1, 1, 1, 0.09])!,
+                CGColor(colorSpace: space, components: [1, 1, 1, 0.02])!,
+                CGColor(colorSpace: space, components: [1, 1, 1, 0])!,
+            ] as CFArray,
+            locations: [0, 0.35, 0.7]
+        ) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: CGFloat(s) * 0.3, y: CGFloat(s)),
+                end: CGPoint(x: CGFloat(s) * 0.5, y: 0),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+        // radial vignette
+        if let vig = CGGradient(
+            colorsSpace: space,
+            colors: [
+                CGColor(colorSpace: space, components: [0, 0, 0, 0])!,
+                CGColor(colorSpace: space, components: [0, 0, 0, 0.28])!,
+            ] as CFArray,
+            locations: [0.4, 1.0]
+        ) {
+            let c = CGPoint(x: CGFloat(s) / 2, y: CGFloat(s) / 2)
+            ctx.drawRadialGradient(
+                vig,
+                startCenter: c, startRadius: 0,
+                endCenter: c, endRadius: CGFloat(s) * 0.7071,
+                options: [.drawsAfterEndLocation]
+            )
+        }
+        return ctx.makeImage()
+    }()
+
     private static let noise: NSImage? = {
         let side = 192
-        var bytes = (0..<side * side).map { _ in UInt8.random(in: 0...255) }
-        guard let provider = CGDataProvider(data: Data(bytes: &bytes, count: bytes.count) as CFData),
+        var bytes = [UInt8](repeating: 0, count: side * side)
+        arc4random_buf(&bytes, bytes.count)
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
               let cg = CGImage(
                   width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: side,
                   space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
@@ -93,34 +156,63 @@ final class BackdropView: NSView {
 
     override func layout() {
         super.layout()
+        guard bounds.width > 1, bounds.height > 1 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let long = max(bounds.width, bounds.height)
+
+        // keep the animated color field compact (~240px on the long side) and scale on GPU
+        let targetLong: CGFloat = 240
+        let scaleDown = targetLong / max(bounds.width, bounds.height)
+        let fw = max(64, (bounds.width * scaleDown).rounded())
+        let fh = max(64, (bounds.height * scaleDown).rounded())
+        fieldSize = CGSize(width: fw, height: fh)
+        let long = max(fw, fh)
+
+        field.transform = CATransform3DIdentity
+        field.bounds = CGRect(x: 0, y: 0, width: fw, height: fh)
+        field.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        field.transform = CATransform3DMakeScale(bounds.width / fw, bounds.height / fh, 1)
+
         // the field is square, so overscan it to cover the screen without stretching
-        base.frame = CGRect(x: bounds.midX - long / 2, y: bounds.midY - long / 2, width: long, height: long)
-        dim.frame = bounds
-        sheen.frame = bounds
-        grain.frame = bounds
-        vignette.frame = bounds
+        base.frame = CGRect(x: fw / 2 - long / 2, y: fh / 2 - long / 2, width: long, height: long)
         glint.bounds = CGRect(x: 0, y: 0, width: long * 0.8, height: long * 0.55)
-        glint.position = CGPoint(x: bounds.width * 0.3, y: bounds.height * 0.85)
+        glint.position = CGPoint(x: fw * 0.3, y: fh * 0.85)
         for (b, spec) in zip(blobs, Self.blobSpecs) {
             let side = long * spec.size
             b.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            b.position = CGPoint(x: bounds.width * spec.center.x, y: bounds.height * spec.center.y)
+            b.position = CGPoint(x: fw * spec.center.x, y: fh * spec.center.y)
             b.mask?.frame = b.bounds
         }
+
+        overlay.frame = bounds
+        grain.frame = bounds
         CATransaction.commit()
         if blobs.first?.animation(forKey: "spin") != nil { startMotion() }
     }
 
     func update(image: CGImage?, animated: Bool) {
-        let fade = CATransition()
-        fade.duration = 1.2
-        fade.type = .fade
-        for l in [base] + blobs { l.add(fade, forKey: "contents") }
-        base.contents = image
-        for b in blobs { b.contents = animated ? image : nil }
+        let sameImage = (base.contents as AnyObject?) === (image as AnyObject?)
+        if !sameImage {
+            if base.contents != nil {
+                let fade = CATransition()
+                fade.duration = 0.85
+                fade.type = .fade
+                for l in [base] + blobs { l.add(fade, forKey: "contents") }
+            }
+            base.contents = image
+        }
+        for b in blobs {
+            let target: CGImage? = animated ? image : nil
+            if (b.contents as AnyObject?) !== (target as AnyObject?) {
+                if sameImage {
+                    let fade = CATransition()
+                    fade.duration = 0.45
+                    fade.type = .fade
+                    b.add(fade, forKey: "contents")
+                }
+                b.contents = target
+            }
+        }
 
         if !animated {
             (blobs + [glint]).forEach { $0.removeAllAnimations() }
@@ -131,7 +223,8 @@ final class BackdropView: NSView {
 
     /// slow spin, a lazy elliptical wander and a gentle breath per blob, all out of phase
     private func startMotion() {
-        let long = max(bounds.width, bounds.height)
+        let fw = fieldSize.width, fh = fieldSize.height
+        let long = max(fw, fh)
         for (i, (b, spec)) in zip(blobs, Self.blobSpecs).enumerated() {
             if b.animation(forKey: "spin") == nil {
                 let spin = CABasicAnimation(keyPath: "transform.rotation.z")
@@ -139,6 +232,7 @@ final class BackdropView: NSView {
                 spin.toValue = (i % 2 == 0 ? 1 : -1) * Double.pi * 2
                 spin.duration = spec.spin
                 spin.repeatCount = .infinity
+                spin.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 24, preferred: 20)
                 b.add(spin, forKey: "spin")
 
                 let breathe = CABasicAnimation(keyPath: "transform.scale")
@@ -149,10 +243,11 @@ final class BackdropView: NSView {
                 breathe.repeatCount = .infinity
                 breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 breathe.timeOffset = Double(i) * 3
+                breathe.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 24, preferred: 20)
                 b.add(breathe, forKey: "breathe")
             }
 
-            // the wander path depends on the view size, so it's rebuilt on layout
+            // the wander path depends on the field size, so it's rebuilt on layout
             let r = long * spec.drift
             let path = CGPath(ellipseIn: CGRect(x: b.position.x - r, y: b.position.y - r * 0.7, width: r * 2, height: r * 1.4), transform: nil)
             let wander = CAKeyframeAnimation(keyPath: "position")
@@ -161,16 +256,18 @@ final class BackdropView: NSView {
             wander.duration = spec.wander
             wander.repeatCount = .infinity
             wander.timeOffset = Double(i) * 5
+            wander.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 24, preferred: 20)
             b.add(wander, forKey: "wander")
         }
 
         let sweep = CABasicAnimation(keyPath: "position")
-        sweep.fromValue = CGPoint(x: bounds.width * 0.2, y: bounds.height * 0.88)
-        sweep.toValue = CGPoint(x: bounds.width * 0.8, y: bounds.height * 0.7)
+        sweep.fromValue = CGPoint(x: fw * 0.2, y: fh * 0.88)
+        sweep.toValue = CGPoint(x: fw * 0.8, y: fh * 0.7)
         sweep.duration = 16
         sweep.autoreverses = true
         sweep.repeatCount = .infinity
         sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        sweep.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 24, preferred: 20)
         glint.add(sweep, forKey: "sweep")
     }
 }
@@ -312,7 +409,6 @@ struct DesktopArtworkView: View {
             if prefs.desktopLyrics {
                 LyricsView(fontSize: (Self.art * 0.056).rounded(), anchor: 0.32)
                     .frame(width: Self.lyricsWidth, height: Self.art)
-                    .shadow(color: .black.opacity(0.2), radius: 10)
                     .offset(x: (Self.art + Self.gap) / 2)
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .offset(x: 24)),

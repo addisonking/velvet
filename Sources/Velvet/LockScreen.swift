@@ -69,6 +69,7 @@ final class LockScreenController {
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                LockArtworkCache.clear()
                 self.prerender()
                 guard !self.panels.isEmpty else { return }
                 self.show(preview: self.preview)
@@ -127,16 +128,18 @@ final class LockScreenController {
         }
     }
 
+    private var prerenderTask: Task<Void, Never>?
+
     /// renders the lock artwork ahead of time, so locking only has to put up a finished image
     private func prerender() {
+        prerenderTask?.cancel()
         guard prefs.lockScreen, let art = np.artwork, let screen = NSScreen.lockArtwork else { return }
         let size = screen.frame.size, scale = screen.backingScaleFactor
-        Task { _ = await LockArtworkCache.render(art, size: size, scale: scale) }
+        prerenderTask = Task { _ = await LockArtworkCache.render(art, size: size, scale: scale) }
     }
 
     private func didLock() {
         locked = true
-        prefs.lockLyrics = false
         guard prefs.lockScreen, np.hasTrack else { return }
         show(preview: false)
     }
@@ -269,7 +272,6 @@ struct LockScreenView: View {
 
                     LyricsView(fontSize: 34 * s, anchor: 0.36)
                         .frame(width: lyricsW, height: h * 0.72)
-                        .shadow(color: .black.opacity(0.25), radius: 12)
                         .position(x: lyricsX, y: midY)
                         .transition(.opacity.combined(with: .offset(x: 24)))
                 }
@@ -319,7 +321,7 @@ private struct LockArtwork: View {
     var body: some View {
         let w = size.width, h = size.height
         let key = image.map { LockArtworkCache.key($0, size, scale) } ?? ""
-        let shown = LockArtworkCache.cached(key) ?? rendered
+        let shown = image.flatMap { LockArtworkCache.cached(for: $0, size: size, scale: scale) } ?? rendered
 
         ZStack {
             if let shown {
@@ -477,29 +479,63 @@ final class MotionPlayerView: NSView {
     }
 }
 
-/// the latest lock artwork, kept around so a lock doesn't have to start rendering
+/// recent lock artworks kept ready in a true 2-entry LRU keyed by strong NSImage identity
 @MainActor
 enum LockArtworkCache {
-    private static var entry: (key: String, image: CGImage)?
+    private struct Entry {
+        let key: String
+        let source: NSImage
+        let rendered: CGImage
+    }
+    private static var entries: [Entry] = []
+    private static var inflight: [String: Task<CGImage?, Never>] = [:]
+    private static let renderQueue = DispatchQueue(label: "velvet.lock.render", qos: .userInitiated)
+    private static let limit = 2
 
     static func key(_ image: NSImage, _ size: CGSize, _ scale: CGFloat) -> String {
         "\(ObjectIdentifier(image).hashValue)-\(Int(size.width))x\(Int(size.height))@\(scale)"
     }
 
+    static func clear() {
+        entries.removeAll()
+    }
+
     static func cached(_ key: String) -> CGImage? {
-        entry?.key == key ? entry?.image : nil
+        entries.first { $0.key == key }?.rendered
+    }
+
+    static func cached(for image: NSImage, size: CGSize, scale: CGFloat) -> CGImage? {
+        let k = key(image, size, scale)
+        return entries.first { $0.key == k && $0.source === image }?.rendered
     }
 
     static func render(_ image: NSImage, size: CGSize, scale: CGFloat) async -> CGImage? {
-        let key = key(image, size, scale)
-        if let hit = cached(key) { return hit }
+        let k = key(image, size, scale)
+        if let idx = entries.firstIndex(where: { $0.key == k && $0.source === image }) {
+            let hit = entries.remove(at: idx)
+            entries.append(hit)
+            return hit.rendered
+        }
+        if let running = inflight[k] { return await running.value }
         guard size.width > 0, size.height > 0 else { return nil }
         let aspect = size.width / size.height
         let pixelHeight = size.height * scale
-        let result = await Task.detached(priority: .userInitiated) {
-            ArtworkProcessing.lockScreen(image, aspect: aspect, pixelHeight: pixelHeight)
-        }.value
-        if let result { entry = (key, result) }
+        // run Metal waitUntilCompleted on a dedicated GCD queue so Swift cooperative threads never block
+        let task = Task<CGImage?, Never> {
+            await withCheckedContinuation { cont in
+                renderQueue.async {
+                    cont.resume(returning: ArtworkProcessing.lockScreen(image, aspect: aspect, pixelHeight: pixelHeight))
+                }
+            }
+        }
+        inflight[k] = task
+        let result = await task.value
+        inflight[k] = nil
+        if let result {
+            entries.removeAll { $0.key == k }
+            entries.append(Entry(key: k, source: image, rendered: result))
+            if entries.count > limit { entries.removeFirst() }
+        }
         return result
     }
 }

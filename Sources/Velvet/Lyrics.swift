@@ -26,7 +26,28 @@ final class Lyrics {
     var available: Bool { state == .loaded && !lines.isEmpty }
 
     private var task: Task<Void, Never>?
-    private let cache = NSCache<NSString, NSString>()
+    private let cache = NSCache<NSString, NSArray>()
+    private var misses = Set<String>()
+
+    private static let diskFolder: URL = {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.velvet.app").appendingPathComponent("lyrics")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.urlCache = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 16 * 1024 * 1024)
+        cfg.timeoutIntervalForRequest = 8
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func diskPath(for key: String) -> URL {
+        var h: UInt64 = 14695981039346656037
+        for b in key.utf8 { h ^= UInt64(b); h &*= 1099511628211 }
+        return diskFolder.appendingPathComponent(String(format: "%016llx.lrc", h))
+    }
 
     func clear() {
         task?.cancel()
@@ -36,15 +57,72 @@ final class Lyrics {
 
     func load(title: String, artist: String, album: String, duration: Double) {
         task?.cancel()
+        let cleanTitle = TitleCleaner.title(title)
+        let cleanArtist = TitleCleaner.artist(artist)
+        guard !cleanTitle.isEmpty else {
+            lines = []
+            state = .unavailable
+            return
+        }
+        let normAlbum = TitleCleaner.normalize(TitleCleaner.album(album))
+        let durBucket = duration > 0 ? Int((duration / 5.0).rounded()) : 0
+        let key = "\(TitleCleaner.normalize(cleanTitle))|\(TitleCleaner.normalize(cleanArtist))|\(normAlbum)|\(durBucket)"
+        if let hit = cache.object(forKey: key as NSString) as? [LyricLine] {
+            lines = hit
+            state = .loaded
+            return
+        }
+        if misses.contains(key) {
+            lines = []
+            state = .unavailable
+            return
+        }
         lines = []
         state = .loading
+        let file = Self.diskPath(for: key)
         task = Task { [weak self] in
-            let lrc = await Self.fetch(title: title, artist: artist, album: album, duration: duration)
-            guard let self, !Task.isCancelled else { return }
-            if let lrc, case let parsed = LRC.parse(lrc), !parsed.isEmpty {
-                self.lines = parsed
+            // check persistent disk cache on background thread; delete corrupt/empty entries
+            let diskParsed: [LyricLine]? = await Task.detached(priority: .userInitiated) {
+                guard let cachedLrc = try? String(contentsOf: file, encoding: .utf8), !cachedLrc.isEmpty else { return nil }
+                let parsed = LRC.parse(cachedLrc)
+                if parsed.isEmpty {
+                    try? FileManager.default.removeItem(at: file)
+                    return nil
+                }
+                return parsed
+            }.value
+            if let diskParsed {
+                guard let self, !Task.isCancelled else { return }
+                self.cache.setObject(diskParsed as NSArray, forKey: key as NSString)
+                self.lines = diskParsed
                 self.state = .loaded
-            } else {
+                return
+            }
+
+            let fetchResult = await Self.fetch(cleanTitle: cleanTitle, cleanArtist: cleanArtist, album: album, duration: duration)
+            guard let self, !Task.isCancelled else { return }
+            switch fetchResult {
+            case .found(let lrc, let persist):
+                let parsed = await Task.detached(priority: .userInitiated) { LRC.parse(lrc) }.value
+                guard !Task.isCancelled else { return }
+                if !parsed.isEmpty {
+                    self.cache.setObject(parsed as NSArray, forKey: key as NSString)
+                    self.lines = parsed
+                    self.state = .loaded
+                    if persist {
+                        Task.detached(priority: .utility) {
+                            try? lrc.write(to: file, atomically: true, encoding: .utf8)
+                        }
+                    }
+                    return
+                }
+                self.misses.insert(key)
+                self.state = .unavailable
+            case .notFound:
+                self.misses.insert(key)
+                self.state = .unavailable
+            case .networkError:
+                // transient network error: do not poison misses so later retries succeed
                 self.state = .unavailable
             }
         }
@@ -62,40 +140,74 @@ final class Lyrics {
 
     // MARK: lrclib
 
-    private static func fetch(title: String, artist: String, album: String, duration: Double) async -> String? {
-        let t = TitleCleaner.title(title)
-        let a = TitleCleaner.artist(artist)
-        guard !t.isEmpty else { return nil }
+    private enum FetchResult: Sendable {
+        case found(String, persist: Bool)
+        case notFound
+        case networkError
+    }
 
+    private enum RequestResult {
+        case ok(Any)
+        case notFound
+        case failed
+    }
+
+    private static func fetch(cleanTitle t: String, cleanArtist a: String, album: String, duration: Double) async -> FetchResult {
         var get = URLComponents(string: "https://lrclib.net/api/get")!
         get.queryItems = [.init(name: "track_name", value: t), .init(name: "artist_name", value: a)]
         if !album.isEmpty { get.queryItems?.append(.init(name: "album_name", value: album)) }
         if duration > 0 { get.queryItems?.append(.init(name: "duration", value: String(Int(duration.rounded())))) }
-        if let obj = await request(get.url) as? [String: Any], let synced = obj["syncedLyrics"] as? String, !synced.isEmpty {
-            return synced
+        switch await request(get.url) {
+        case .ok(let json):
+            if let obj = json as? [String: Any], let synced = obj["syncedLyrics"] as? String, !synced.isEmpty {
+                return .found(synced, persist: true)
+            }
+        case .failed:
+            return .networkError
+        case .notFound:
+            break
         }
 
         var search = URLComponents(string: "https://lrclib.net/api/search")!
         search.queryItems = [.init(name: "track_name", value: t), .init(name: "artist_name", value: a)]
-        guard let results = await request(search.url) as? [[String: Any]] else { return nil }
-        let synced = results.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
-        let best = synced.min { lhs, rhs in
-            let l = abs(((lhs["duration"] as? Double) ?? 0) - duration)
-            let r = abs(((rhs["duration"] as? Double) ?? 0) - duration)
-            return l < r
+        let results: [[String: Any]]
+        switch await request(search.url) {
+        case .ok(let json):
+            results = json as? [[String: Any]] ?? []
+        case .notFound:
+            return .notFound
+        case .failed:
+            return .networkError
         }
-        if let best, duration > 0, abs(((best["duration"] as? Double) ?? duration) - duration) > 8 { return nil }
-        return best?["syncedLyrics"] as? String
+        let synced = results.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
+        let best: [String: Any]?
+        if duration > 0 {
+            best = synced.min { lhs, rhs in
+                let l = abs(((lhs["duration"] as? Double) ?? 0) - duration)
+                let r = abs(((rhs["duration"] as? Double) ?? 0) - duration)
+                return l < r
+            }
+            if let best, abs(((best["duration"] as? Double) ?? duration) - duration) > 8 { return .notFound }
+        } else {
+            best = synced.first
+        }
+        if let text = best?["syncedLyrics"] as? String {
+            return .found(text, persist: duration > 0)
+        }
+        return .notFound
     }
 
-    private static func request(_ url: URL?) async -> Any? {
-        guard let url else { return nil }
+    private static func request(_ url: URL?) async -> RequestResult {
+        guard let url else { return .notFound }
         var req = URLRequest(url: url)
         req.setValue("Velvet/1.0 (macOS now playing)", forHTTPHeaderField: "User-Agent")
-        req.timeoutInterval = 10
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return try? JSONSerialization.jsonObject(with: data)
+        req.timeoutInterval = 8
+        guard let (data, resp) = try? await session.data(for: req),
+              let status = (resp as? HTTPURLResponse)?.statusCode else { return .failed }
+        if status == 404 { return .notFound }
+        guard status == 200 else { return .failed }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return .failed }
+        return .ok(obj)
     }
 }
 
@@ -146,10 +258,10 @@ enum LRC {
             return (words.map(\.text).joined(separator: " "), words)
         }
 
-        // no word timing: spread the line across a plausible singing duration
+        // no word timing: spread the line across a natural singing duration
         let pieces = body.split(separator: " ").map(String.init)
         let chars = Double(pieces.reduce(0) { $0 + $1.count + 1 })
-        let sung = min(end - start, max(1.2, chars * 0.075 + 0.5))
+        let sung = min((end - start) * 0.94, max(1.0, chars * 0.068 + 0.38))
         var t = start
         let words = pieces.map { p -> LyricWord in
             let d = sung * Double(p.count + 1) / max(chars, 1)
@@ -169,11 +281,42 @@ struct LyricsView: View {
     var anchor: CGFloat = 0.32
     let np = NowPlaying.shared
     let lyrics = Lyrics.shared
+    @State private var current: Int?
+
+    /// slight lead to cover scroll rise without rushing ahead of the vocal
+    fileprivate static let syncLead: Double = 0.15
+
+    private func syncCurrent(at date: Date = .now) {
+        let next = lyrics.index(at: np.position(at: date) + Self.syncLead)
+        if next != current { current = next }
+    }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
-            let t = np.position(at: ctx.date) + 0.12
-            LyricsList(lines: lyrics.lines, current: lyrics.index(at: t), fontSize: fontSize, anchor: anchor)
+        GeometryReader { geo in
+            LyricsList(
+                lines: lyrics.lines,
+                current: current,
+                fontSize: fontSize,
+                anchor: anchor,
+                width: geo.size.width
+            )
+            .equatable()
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .onAppear { syncCurrent() }
+        .onChange(of: np.elapsed) { _, _ in syncCurrent() }
+        .onChange(of: np.timestamp) { _, _ in syncCurrent() }
+        .onChange(of: np.isPlaying) { _, _ in syncCurrent() }
+        .onChange(of: np.trackKey) { _, _ in syncCurrent() }
+        .onChange(of: lyrics.lines) { _, _ in syncCurrent() }
+        .task(id: np.isPlaying) {
+            syncCurrent()
+            guard np.isPlaying else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { break }
+                syncCurrent()
+            }
         }
         .overlay {
             if lyrics.state == .unavailable || lyrics.state == .idle {
@@ -186,12 +329,21 @@ struct LyricsView: View {
     }
 }
 
-private struct LyricsList: View {
+private struct LyricsList: View, Equatable {
     var lines: [LyricLine]
     var current: Int?
     var fontSize: CGFloat
     var anchor: CGFloat
+    var width: CGFloat
     @State private var positioned = false
+
+    static func == (lhs: LyricsList, rhs: LyricsList) -> Bool {
+        lhs.current == rhs.current
+            && lhs.fontSize == rhs.fontSize
+            && lhs.anchor == rhs.anchor
+            && abs(lhs.width - rhs.width) < 0.5
+            && lhs.lines == rhs.lines
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -199,7 +351,8 @@ private struct LyricsList: View {
                 VStack(alignment: .leading, spacing: fontSize * 0.85) {
                     Color.clear.frame(height: 400)
                     ForEach(lines) { line in
-                        LyricLineView(line: line, distance: distance(line.id), fontSize: fontSize)
+                        LyricLineView(line: line, distance: distance(line.id), fontSize: fontSize, width: width)
+                            .equatable()
                             .id(line.id)
                             .onTapGesture { NowPlaying.shared.seek(to: line.start) }
                     }
@@ -233,7 +386,7 @@ private struct LyricsList: View {
     private func scroll(_ proxy: ScrollViewProxy, to index: Int?, animated: Bool) {
         guard let target = index ?? lines.first?.id else { return }
         if animated {
-            withAnimation(.spring(response: 0.7, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.65, dampingFraction: 0.86)) {
                 proxy.scrollTo(target, anchor: UnitPoint(x: 0, y: anchor))
             }
             return
@@ -247,124 +400,199 @@ private struct LyricsList: View {
     }
 
     private func distance(_ id: Int) -> Int {
-        guard let current else { return id + 1 }
-        return id - current
+        guard let current else { return min(id + 1, 6) }
+        // clamp off-screen lines to ±6 so ~50 invisible lines never re-animate or re-blur on line change
+        return min(max(id - current, -6), 6)
     }
 }
 
-private struct LyricLineView: View {
+private struct LyricLineView: View, Equatable {
     var line: LyricLine
     var distance: Int
     var fontSize: CGFloat
+    var width: CGFloat
+
+    static func == (lhs: LyricLineView, rhs: LyricLineView) -> Bool {
+        lhs.distance == rhs.distance
+            && lhs.fontSize == rhs.fontSize
+            && abs(lhs.width - rhs.width) < 0.5
+            && lhs.line == rhs.line
+    }
 
     var body: some View {
         Group {
             if distance == 0 {
-                TimelineView(.animation) { ctx in
-                    let t = NowPlaying.shared.position(at: ctx.date) + 0.12
-                    WordFlow(spacing: fontSize * 0.26, lineSpacing: fontSize * 0.08) {
-                        ForEach(Array(line.words.enumerated()), id: \.offset) { _, word in
-                            SungWord(text: word.text, progress: progress(word, t), fontSize: fontSize)
-                        }
-                    }
-                }
+                ActiveLyricLine(line: line, fontSize: fontSize, width: width)
+                    .transition(.identity)
             } else {
                 Text(line.text)
                     .font(.system(size: fontSize, weight: .bold))
                     .foregroundStyle(.white.opacity(distance < 0 ? 0.28 : 0.36))
                     .lineSpacing(fontSize * 0.08)
                     .blur(radius: blur)
+                    .transition(.identity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .scaleEffect(distance == 0 ? 1 : 0.97, anchor: .leading)
-        .animation(.spring(response: 0.6, dampingFraction: 0.85).delay(Double(max(distance, 0)) * 0.035), value: distance)
+        .animation(.spring(response: 0.58, dampingFraction: 0.85).delay(Double(max(distance, 0)) * 0.032), value: distance)
     }
 
     private var blur: CGFloat { min(CGFloat(abs(distance)), 5) * 0.9 }
+}
 
-    private func progress(_ w: LyricWord, _ t: Double) -> Double {
+/// pure-SwiftUI Canvas active lyric line with pre-rasterized word bitmaps (zero CoreText shaping at 60fps).
+/// stays cleanly inside ScrollView/.mask/animations on seeks and rewinds with zero NSView clipping.
+private struct ActiveLyricLine: View {
+    var line: LyricLine
+    var fontSize: CGFloat
+    var width: CGFloat
+    let np = NowPlaying.shared
+    @Environment(\.displayScale) private var displayScale
+
+    private final class CachedLayout {
+        struct PlacedWord {
+            let word: LyricWord
+            let origin: CGPoint
+            let size: CGSize
+            let dim: CGImage?
+            let lit: CGImage?
+        }
+        let placed: [PlacedWord]
+        let height: CGFloat
+        let scale: CGFloat
+        init(placed: [PlacedWord], height: CGFloat, scale: CGFloat) {
+            self.placed = placed; self.height = height; self.scale = scale
+        }
+    }
+
+    private static let layoutCache = NSCache<NSString, CachedLayout>()
+
+    var body: some View {
+        let scale = max(displayScale, 1)
+        let measured = Self.measure(line: line, fontSize: fontSize, maxWidth: width, scale: scale)
+        let glowPad: CGFloat = 10
+        let _ = (np.elapsed, np.timestamp, np.isPlaying, np.rate)
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: !np.isPlaying || np.rate <= 0)) { ctx in
+            let t = np.position(at: ctx.date) + LyricsView.syncLead
+            let liftMax = fontSize * 0.05
+            Canvas(opaque: false, rendersAsynchronously: false) { gctx, _ in
+                for item in measured.placed {
+                    let p = Self.progress(item.word, t)
+                    let lift = liftMax * Self.smooth(p)
+                    let pt = CGPoint(x: item.origin.x, y: item.origin.y + glowPad - lift)
+
+                    if p <= 0 {
+                        if let cg = item.dim {
+                            gctx.draw(Image(decorative: cg, scale: measured.scale), at: pt, anchor: .topLeading)
+                        }
+                    } else if p >= 1 {
+                        if let cg = item.lit {
+                            gctx.draw(Image(decorative: cg, scale: measured.scale), at: pt, anchor: .topLeading)
+                        }
+                    } else {
+                        if let cg = item.dim {
+                            gctx.draw(Image(decorative: cg, scale: measured.scale), at: pt, anchor: .topLeading)
+                        }
+                        if let cg = item.lit {
+                            let w = item.size.width
+                            let h = item.size.height
+                            let soft = min(w, fontSize * 0.6)
+                            let travel = w + soft
+                            let edgeX = pt.x + travel * p - soft
+
+                            gctx.drawLayer { layer in
+                                let glow = 0.35 * p * (1 - p) * 4
+                                if glow > 0.01 {
+                                    layer.addFilter(.shadow(color: .white.opacity(glow), radius: 6))
+                                }
+                                layer.draw(Image(decorative: cg, scale: measured.scale), at: pt, anchor: .topLeading)
+
+                                layer.blendMode = .destinationIn
+                                let pad: CGFloat = 12
+                                let maskRect = CGRect(x: pt.x - pad, y: pt.y - pad, width: w + pad * 2, height: h + pad * 2)
+                                layer.fill(
+                                    Path(maskRect),
+                                    with: .linearGradient(
+                                        Gradient(colors: [.white, .clear]),
+                                        startPoint: CGPoint(x: edgeX, y: pt.y),
+                                        endPoint: CGPoint(x: edgeX + soft, y: pt.y)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: measured.height + glowPad * 2, maxHeight: measured.height + glowPad * 2, alignment: .topLeading)
+        .padding(.vertical, -glowPad)
+        .accessibilityLabel(line.text)
+    }
+
+    private static func progress(_ w: LyricWord, _ t: Double) -> Double {
         guard w.end > w.start else { return t >= w.start ? 1 : 0 }
         return min(max((t - w.start) / (w.end - w.start), 0), 1)
     }
-}
 
-private struct SungWord: View {
-    var text: String
-    var progress: Double
-    var fontSize: CGFloat
-
-    var body: some View {
-        let font = Font.system(size: fontSize, weight: .bold)
-        Text(text)
-            .font(font)
-            .foregroundStyle(.white.opacity(0.36))
-            .overlay {
-                Text(text)
-                    .font(font)
-                    .foregroundStyle(.white)
-                    .shadow(color: .white.opacity(0.35 * progress * (1 - progress) * 4), radius: 6)
-                    .mask {
-                        GeometryReader { g in
-                            let soft = min(g.size.width, fontSize * 0.6)
-                            let travel = g.size.width + soft
-                            HStack(spacing: 0) {
-                                Rectangle().frame(width: g.size.width)
-                                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                                    .frame(width: soft)
-                            }
-                            .offset(x: travel * progress - travel)
-                        }
-                    }
-            }
-            .offset(y: -fontSize * 0.05 * smooth(progress))
+    private static func smooth(_ x: Double) -> CGFloat {
+        CGFloat(x * x * (3 - 2 * x))
     }
 
-    private func smooth(_ x: Double) -> CGFloat { CGFloat(x * x * (3 - 2 * x)) }
-}
-
-/// lays words out left to right, wrapping like text
-struct WordFlow: Layout {
-    var spacing: CGFloat
-    var lineSpacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-        let width = rows.map(\.width).max() ?? 0
-        let height = rows.reduce(0) { $0 + $1.height } + lineSpacing * CGFloat(max(rows.count - 1, 0))
-        return CGSize(width: proposal.width ?? width, height: height)
+    private static func renderWord(_ text: String, size: CGSize, font: NSFont, color: NSColor, scale: CGFloat) -> CGImage? {
+        let pw = max(1, Int(ceil(size.width * scale)))
+        let ph = max(1, Int(ceil(size.height * scale)))
+        guard let ctx = CGContext(
+            data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: pw * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(ph))
+        ctx.scaleBy(x: scale, y: -scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        (text as NSString).draw(at: .zero, withAttributes: [.font: font, .foregroundColor: color])
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for row in arrange(width: bounds.width, subviews: subviews) {
-            var x = bounds.minX
-            for i in row.items {
-                let s = subviews[i].sizeThatFits(.unspecified)
-                subviews[i].place(at: CGPoint(x: x, y: y), proposal: .unspecified)
-                x += s.width + spacing
+    private static func measure(line: LyricLine, fontSize: CGFloat, maxWidth: CGFloat, scale: CGFloat) -> CachedLayout {
+        let key = "\(line.id)|\(line.text)|\(Int((fontSize * 10).rounded()))|\(Int(maxWidth.rounded()))|\(Int((scale * 10).rounded()))" as NSString
+        if let hit = layoutCache.object(forKey: key) { return hit }
+
+        let nsFont = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: nsFont]
+        let dimColor = NSColor.white.withAlphaComponent(0.36)
+        let litColor = NSColor.white
+        // match the font's real space advance so line wraps and word positions align with SwiftUI Text
+        let spacing = (" " as NSString).size(withAttributes: attrs).width
+        let lineSpacing = fontSize * 0.08
+        let limit = maxWidth > 1 ? maxWidth : .infinity
+        let defaultH = ceil(nsFont.ascender - nsFont.descender + nsFont.leading)
+
+        var placed: [CachedLayout.PlacedWord] = []
+        placed.reserveCapacity(line.words.count)
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = defaultH
+
+        for w in line.words {
+            let raw = (w.text as NSString).size(withAttributes: attrs)
+            let sz = CGSize(width: ceil(raw.width), height: ceil(raw.height))
+            if x > 0 && x + sz.width > limit {
+                x = 0
+                y += rowH + lineSpacing
+                rowH = sz.height
             }
-            y += row.height + lineSpacing
+            let dim = renderWord(w.text, size: sz, font: nsFont, color: dimColor, scale: scale)
+            let lit = renderWord(w.text, size: sz, font: nsFont, color: litColor, scale: scale)
+            placed.append(.init(word: w, origin: CGPoint(x: x, y: y), size: sz, dim: dim, lit: lit))
+            x += sz.width + spacing
+            rowH = max(rowH, sz.height)
         }
-    }
-
-    private struct Row { var items: [Int] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
-
-    private func arrange(width: CGFloat, subviews: Subviews) -> [Row] {
-        var rows: [Row] = [Row()]
-        for i in subviews.indices {
-            let s = subviews[i].sizeThatFits(.unspecified)
-            let needed = rows[rows.count - 1].items.isEmpty ? s.width : rows[rows.count - 1].width + spacing + s.width
-            if needed > width, !rows[rows.count - 1].items.isEmpty {
-                rows.append(Row())
-            }
-            var r = rows[rows.count - 1]
-            r.width = r.items.isEmpty ? s.width : r.width + spacing + s.width
-            r.height = max(r.height, s.height)
-            r.items.append(i)
-            rows[rows.count - 1] = r
-        }
-        return rows
+        let result = CachedLayout(placed: placed, height: line.words.isEmpty ? rowH : y + rowH, scale: scale)
+        layoutCache.setObject(result, forKey: key)
+        return result
     }
 }
