@@ -268,6 +268,10 @@ final class NowPlaying {
         }
         guard !artist.isEmpty else { return false }
         if !album.isEmpty { return true }
+        // x and other feeds publish square thumbnails too, but only music players have a queue to skip
+        if let cmds = msg["commands"] as? [Int], !cmds.contains(MRCommand.next.rawValue), !cmds.contains(MRCommand.previous.rawValue) {
+            return false
+        }
         if let w = msg["ArtworkDataWidth"] as? Double, let h = msg["ArtworkDataHeight"] as? Double, w > 0, h > 0 {
             return abs(w / h - 1.0) < 0.15
         }
