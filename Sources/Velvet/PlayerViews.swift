@@ -65,8 +65,8 @@ struct ControlButton: View {
     var body: some View {
         switch control {
         case .lyrics:
-            // no lyrics for this song: keep the slot, hide the button
-            if Lyrics.shared.available {
+            // keep the button visible if lyrics are already open so the user can always close them on instrumentals
+            if Lyrics.shared.available || lyricsActive {
                 GlyphButton(symbol: lyricsActive ? "quote.bubble.fill" : "quote.bubble", size: size, opacity: lyricsActive ? 1 : 0.88, tint: np.palette.tint, hit: size * 2.4) { onLyrics?() }
                     .help("Lyrics")
                     .transition(.opacity)
@@ -111,16 +111,25 @@ struct Scrubber<Content: View>: View {
     @State private var drag: Double?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
-            let pos = drag.map { $0 * np.duration } ?? np.position(at: ctx.date)
-            let frac = np.duration > 0 ? pos / np.duration : 0
-            content(pos, frac, drag != nil) { f in
-                if let f {
-                    withAnimation(.spring(response: 0.25)) { drag = f }
-                } else {
-                    if let d = drag, np.duration > 0 { np.seek(to: d * np.duration) }
-                    withAnimation(.spring(response: 0.3)) { drag = nil }
-                }
+        let _ = (np.elapsed, np.timestamp, np.duration, np.trackKey)
+        if np.isPlaying {
+            TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
+                row(at: ctx.date)
+            }
+        } else {
+            row(at: .now)
+        }
+    }
+
+    private func row(at date: Date) -> some View {
+        let pos = drag.map { $0 * np.duration } ?? np.position(at: date)
+        let frac = np.duration > 0 ? pos / np.duration : 0
+        return content(pos, frac, drag != nil) { f in
+            if let f {
+                withAnimation(.spring(response: 0.25)) { drag = f }
+            } else {
+                if let d = drag, np.duration > 0 { np.seek(to: d * np.duration) }
+                withAnimation(.spring(response: 0.3)) { drag = nil }
             }
         }
     }

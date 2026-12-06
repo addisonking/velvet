@@ -1,5 +1,5 @@
 import Accelerate
-import AVFoundation
+@preconcurrency import AVFoundation
 import AudioToolbox
 import CoreAudio
 import SwiftUI
@@ -35,11 +35,16 @@ final class AudioLevels: @unchecked Sendable {
     private let queue = DispatchQueue(label: "velvet.audiolevels", qos: .userInteractive)
     private var running = false
 
-    // fft state, only touched on `queue`
+    // fft state, only touched on `queue` (pre-allocated for zero per-hop allocations)
     private let fftSize = 1024
     private lazy var fft = vDSP.FFT(log2n: vDSP_Length(log2(Double(fftSize))), radix: .radix2, ofType: DSPSplitComplex.self)
     private lazy var window = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: fftSize, isHalfWindow: false)
     private var ring = [Float]()
+    private var ringHead = 0
+    private var scratchWindowed = [Float](repeating: 0, count: 1024)
+    private var scratchReal = [Float](repeating: 0, count: 512)
+    private var scratchImag = [Float](repeating: 0, count: 512)
+    private var scratchMags = [Float](repeating: 0, count: 512)
     private var sampleRate: Double = 48_000
 
     func bands() -> [Float] {
@@ -120,7 +125,8 @@ final class AudioLevels: @unchecked Sendable {
         procID = nil
         aggregateID = kAudioObjectUnknown
         tapID = kAudioObjectUnknown
-        ring.removeAll()
+        ring.removeAll(keepingCapacity: true)
+        ringHead = 0
     }
 
     // MARK: dsp
@@ -136,9 +142,18 @@ final class AudioLevels: @unchecked Sendable {
             ring.append(floats[i])
             i += stride
         }
-        while ring.count >= fftSize {
-            analyze(Array(ring.prefix(fftSize)))
-            ring.removeFirst(fftSize / 2)
+        while ring.count - ringHead >= fftSize {
+            ring.withUnsafeBufferPointer { buf in
+                analyze(UnsafeBufferPointer(rebasing: buf[ringHead..<(ringHead + fftSize)]))
+            }
+            ringHead += fftSize / 2
+        }
+        if ringHead > 4096 {
+            ring.removeFirst(ringHead)
+            ringHead = 0
+        } else if ringHead == ring.count {
+            ring.removeAll(keepingCapacity: true)
+            ringHead = 0
         }
     }
 
@@ -157,25 +172,26 @@ final class AudioLevels: @unchecked Sendable {
                 guard (try? file.read(into: buffer, frameCount: AVAudioFrameCount(self.fftSize))) != nil,
                       let ch = buffer.floatChannelData, Int(buffer.frameLength) == self.fftSize else { return }
                 let samples = Array(UnsafeBufferPointer(start: ch[0], count: self.fftSize))
-                self.queue.async { self.analyze(samples) }
+                self.queue.async {
+                    samples.withUnsafeBufferPointer { self.analyze($0) }
+                }
             }
         }
     }
 
-    private func analyze(_ samples: [Float]) {
-        let windowed = vDSP.multiply(samples, window)
+    private func analyze(_ samples: UnsafeBufferPointer<Float>) {
+        precondition(samples.count == fftSize)
+        guard let src = samples.baseAddress else { return }
+        vDSP_vmul(src, 1, window, 1, &scratchWindowed, 1, vDSP_Length(fftSize))
         let half = fftSize / 2
-        var real = [Float](repeating: 0, count: half)
-        var imag = [Float](repeating: 0, count: half)
-        var magnitudes = [Float](repeating: 0, count: half)
-        real.withUnsafeMutableBufferPointer { rp in
-            imag.withUnsafeMutableBufferPointer { ip in
+        scratchReal.withUnsafeMutableBufferPointer { rp in
+            scratchImag.withUnsafeMutableBufferPointer { ip in
                 var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
-                windowed.withUnsafeBytes { raw in
+                scratchWindowed.withUnsafeBytes { raw in
                     vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(half))
                 }
                 fft?.forward(input: split, output: &split)
-                vDSP.absolute(split, result: &magnitudes)
+                vDSP.absolute(split, result: &scratchMags)
             }
         }
 
@@ -186,9 +202,13 @@ final class AudioLevels: @unchecked Sendable {
         var peak: Float = 0
         for b in 0..<Self.bandCount {
             let lo = max(1, Int(edges[b] / binHz)), hi = min(half - 1, max(lo + 1, Int(edges[b + 1] / binHz)))
-            let slice = magnitudes[lo..<hi]
-            let mean = slice.reduce(0, +) / Float(slice.count)
-            peak = max(peak, slice.max() ?? 0)
+            var sum: Float = 0
+            for k in lo..<hi {
+                let m = scratchMags[k]
+                sum += m
+                if m > peak { peak = m }
+            }
+            let mean = sum / Float(hi - lo)
             // higher bands carry less energy; tilt them up so the bars feel even
             let tilt = Float(1 + Double(b) * 0.9)
             let db = 20 * log10(mean * tilt / Float(fftSize) + 1e-7)

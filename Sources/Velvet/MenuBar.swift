@@ -29,16 +29,32 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         track { [weak self] in self?.updateItem() }
     }
 
+    private var lastThumbSource: NSImage?
+    private var lastThumb: NSImage?
+
     private func updateItem() {
         guard let button = item.button else { return }
         if prefs.menuBar && np.hasTrack {
             let title = np.title.count > 24 ? String(np.title.prefix(23)) + "…" : np.title
-            button.title = " " + title
-            button.image = np.artwork.map { Self.thumbnail($0) } ?? Self.noteIcon
+            let wantedTitle = " " + title
+            if button.title != wantedTitle { button.title = wantedTitle }
+            if let art = np.artwork {
+                if art !== lastThumbSource {
+                    lastThumbSource = art
+                    lastThumb = ArtworkProcessing.menuBarThumbnail(art) ?? Self.noteIcon
+                }
+                if button.image !== lastThumb { button.image = lastThumb }
+            } else {
+                lastThumbSource = nil
+                lastThumb = nil
+                if button.image !== Self.noteIcon { button.image = Self.noteIcon }
+            }
         } else {
             // nothing playing (or title hidden): a quiet note, so everything is still a click away
-            button.title = ""
-            button.image = Self.noteIcon
+            if !button.title.isEmpty { button.title = "" }
+            lastThumbSource = nil
+            lastThumb = nil
+            if button.image !== Self.noteIcon { button.image = Self.noteIcon }
         }
     }
 
@@ -79,15 +95,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         img?.isTemplate = true
         return img
     }()
-
-    private static func thumbnail(_ img: NSImage) -> NSImage {
-        let size = NSSize(width: 18, height: 18)
-        return NSImage(size: size, flipped: false) { rect in
-            NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).addClip()
-            img.draw(in: rect, from: .zero, operation: .copy, fraction: 1)
-            return true
-        }
-    }
 }
 
 // MARK: glass panel

@@ -43,14 +43,16 @@ final class Prefs {
     var desktopDisplay: String { didSet { d.set(desktopDisplay, forKey: "artworkDisplay") } }
     var lockDisplay: String { didSet { d.set(lockDisplay, forKey: "lockDisplay") } }
 
-    /// transient: lyrics panels currently open
-    var lockLyrics = false
-    var desktopLyrics = false
+    /// saved lyrics open state for lock screen and desktop (skipped in snapshot/record runs)
+    private static let isHarness = CommandLine.arguments.contains("--snapshot") || CommandLine.arguments.contains("--record")
+    var lockLyrics: Bool { didSet { if !Self.isHarness { d.set(lockLyrics, forKey: "lockLyrics") } } }
+    var desktopLyrics: Bool { didSet { if !Self.isHarness { d.set(desktopLyrics, forKey: "desktopLyrics") } } }
 
     init() {
         d.register(defaults: [
             "lockScreen": true, "lockLinger": LockLinger.fiveMinutes.rawValue,
             "desktop": false, "animatedArtwork": true, "motionArtwork": true, "menuBar": true, "musicOnly": true,
+            "lockLyrics": false, "desktopLyrics": false,
         ])
         lockScreen = d.bool(forKey: "lockScreen")
         lockLinger = LockLinger(rawValue: d.integer(forKey: "lockLinger")) ?? .fiveMinutes
@@ -61,6 +63,8 @@ final class Prefs {
         musicOnly = d.bool(forKey: "musicOnly")
         desktopDisplay = d.string(forKey: "artworkDisplay") ?? ""
         lockDisplay = d.string(forKey: "lockDisplay") ?? ""
+        lockLyrics = d.bool(forKey: "lockLyrics")
+        desktopLyrics = d.bool(forKey: "desktopLyrics")
     }
 
     /// velvet lives in the menu bar, never the dock
