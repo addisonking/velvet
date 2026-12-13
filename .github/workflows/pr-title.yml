@@ -1,0 +1,22 @@
+name: PR title
+
+# squash merges use the pr title, and the release workflow reads those to pick the next version
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  conventional:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check conventional commit format
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! grep -qE '^(feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert)(\([a-z0-9-]+\))?!?: [a-z]' <<< "$TITLE"; then
+            echo "::error::pr title must look like 'fix(scope): lowercase summary' (feat/fix/perf release, the rest don't)"
+            exit 1
+          fi

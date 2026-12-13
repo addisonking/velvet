@@ -32,6 +32,14 @@ open /Applications/Velvet.app
 
 Grant **System Audio Recording** when prompted so the live waveform reacts to playback.
 
+## Updates
+
+Velvet checks GitHub releases on launch, and on demand from **Check for Updates…** in the app menu or Settings. Updates are signed (ed25519; the key never leaves the maintainer's keychain) and install in place, so keep Velvet in `/Applications`. Copies from before the updater shipped update by hand, once.
+
+## Releasing
+
+Merge a `feat`/`fix`/`perf` PR to `main`, then run `./scripts/release.sh`. CI builds an unsigned draft on every push to main; the script waits for it, signs it locally, and publishes it. See [AGENTS.md](AGENTS.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

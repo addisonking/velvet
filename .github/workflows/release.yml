@@ -1,0 +1,111 @@
+name: Release
+
+# every push to main tests, then (if there's a feat/fix/perf since the last release) builds a fresh
+# unsigned draft, replacing any older draft. scripts/release.sh signs and publishes it locally
+# so the update signing key never touches github
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Override the computed tag (e.g. v2.0.0)"
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+# newest main wins; an older run's draft would just get replaced anyway
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+jobs:
+  test-and-draft:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26 # macOS 26 image, velvet targets macOS 26
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+
+      - name: Build and test
+        run: ./scripts/test.sh
+
+      - name: Pick version
+        id: version
+        env:
+          OVERRIDE: ${{ github.event.inputs.tag }}
+        run: |
+          TAG="${OVERRIDE:-$(./scripts/next-version.sh)}"
+          if [[ -z "$TAG" ]]; then
+            echo "nothing releasable since $(git describe --tags --abbrev=0 --match 'v[0-9]*'), skipping the draft"
+            exit 0
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag must look like v1.2.3" >&2
+            exit 1
+          fi
+          if [[ "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == "false" ]]; then
+            echo "$TAG is already published" >&2
+            exit 1
+          fi
+          echo "Drafting $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build Velvet (Release)
+        if: steps.version.outputs.tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          MARKETING_VERSION="${TAG#v}" \
+          CURRENT_PROJECT_VERSION="$(git rev-list --count HEAD)" \
+            ./scripts/build.sh
+
+      - name: Package and checksum
+        if: steps.version.outputs.tag
+        run: |
+          APP_PATH="build/Velvet.app"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" dist/Velvet.zip
+          hdiutil create -volname "Velvet" -srcfolder "$APP_PATH" -ov -format UDZO dist/Velvet.dmg
+          (cd dist && shasum -a 256 Velvet.zip Velvet.dmg > checksums.txt)
+
+      - name: Attest build provenance
+        if: steps.version.outputs.tag
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/Velvet.zip
+            dist/Velvet.dmg
+
+      - name: Drop older drafts
+        if: steps.version.outputs.tag
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --json tagName,isDraft --jq '.[] | select(.isDraft) | .tagName' |
+            while read -r old; do
+              echo "Deleting draft $old"
+              gh release delete "$old" -R "$GITHUB_REPOSITORY" --yes
+            done
+
+      - name: Create draft release
+        if: steps.version.outputs.tag
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/Velvet.zip
+            dist/Velvet.dmg
+            dist/checksums.txt

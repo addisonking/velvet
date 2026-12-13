@@ -1,0 +1,13 @@
+name: Setup
+description: Select the newest Xcode
+
+runs:
+  using: composite
+  steps:
+    - name: Select latest Xcode
+      shell: bash
+      run: |
+        LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+        echo "Using $LATEST_XCODE"
+        sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+        xcodebuild -version

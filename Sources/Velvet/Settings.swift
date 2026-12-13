@@ -27,6 +27,7 @@ final class SettingsWindowController {
 /// one short page: where velvet shows up, and a couple of basics
 struct SettingsView: View {
     @Bindable var p = Prefs.shared
+    let updater = UpdateChecker.shared
     @State private var launchAtLogin = LoginItem.isEnabled
 
     var body: some View {
@@ -68,11 +69,26 @@ struct SettingsView: View {
                         launchAtLogin = LoginItem.isEnabled
                     }
                 Toggle("Music only", isOn: $p.musicOnly)
+                LabeledContent("Version \(updater.currentVersion)") {
+                    if let release = updater.availableRelease {
+                        Button(updater.isUpdating ? "Installing…" : "Install v\(release.version)") {
+                            Task { await updater.installAvailableUpdate() }
+                        }
+                        .disabled(updater.isUpdating)
+                    } else {
+                        Button(updater.isChecking ? "Checking…" : "Check for Updates") {
+                            Task { await updater.checkForUpdates(userInitiated: true) }
+                        }
+                        .disabled(updater.isChecking)
+                    }
+                }
             } footer: {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let message = updater.statusMessage {
+                        Text(message)
+                    }
                     Text("Music only ignores regular videos in your browser and video players.")
                     HStack {
-                        Text("Velvet \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")")
                         Spacer()
                         Text("Lyrics from LRCLIB")
                     }

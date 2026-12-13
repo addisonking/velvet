@@ -10,6 +10,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let panel = NowPlayingPanel()
     private lazy var menu = buildMenu()
+    private let updateMenuItem = NSMenuItem()
     var openSettings: () -> Void = {}
 
     override init() {
@@ -80,6 +81,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(toggles)
         menu.addItem(.separator())
 
+        updateMenuItem.target = self
+        updateMenuItem.action = #selector(installUpdate)
+        updateMenuItem.isHidden = true
+        menu.addItem(updateMenuItem)
+
         let settings = NSMenuItem(title: "Settings…", action: #selector(settings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
@@ -89,6 +95,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func settings() { openSettings() }
+
+    @objc private func installUpdate() {
+        Task { await UpdateChecker.shared.installAvailableUpdate() }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let updater = UpdateChecker.shared
+        if let release = updater.availableRelease {
+            updateMenuItem.title = updater.isUpdating ? "Updating to v\(release.version)…" : "Install Velvet v\(release.version)"
+            updateMenuItem.isEnabled = !updater.isUpdating
+            updateMenuItem.isHidden = false
+        } else {
+            updateMenuItem.isHidden = true
+        }
+    }
 
     private static let noteIcon: NSImage? = {
         let img = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Velvet")
