@@ -56,6 +56,12 @@ final class NowPlaying {
     /// videos autoplay and get scrolled away, which would flash the desktop backdrop otherwise
     var isSettled = false
     private var settleTask: Task<Void, Never>?
+    /// a new track that arrived unconfirmed (no album, no cover size yet) while a settled track
+    /// is up. browsers send such a provisional title ~0.5s before the full metadata that gets it
+    /// filtered out, so it waits here instead of displacing the settled track first
+    private var candidateKey = ""
+    private var candidateDue = false
+    private var candidateTask: Task<Void, Never>?
     var trackKey: String { "\(title)\u{1f}\(artist)" }
 
     private static var appNameCache: [String: String] = [:]
@@ -278,15 +284,37 @@ final class NowPlaying {
         let newArtist = msg["Artist"] as? String ?? ""
         let newAlbum = msg["Album"] as? String ?? ""
         let newBundle = (msg["parent"] as? String) ?? (msg["bundle"] as? String)
+        let incomingKey = "\(newTitle)\u{1f}\(newArtist)"
         guard !newTitle.isEmpty, Self.isAllowed(msg, artist: newArtist, album: newAlbum, bundle: newBundle) else {
+            // an unmuted browser video stole now playing from the music player, which keeps
+            // playing behind it but never reclaims the origin until its play state cycles.
+            // the filtered player is invisible to velvet either way, so a playing settled track
+            // stays up instead of blanking until that cycle. a paused track, and the filtered
+            // track reclassifying itself, still clear as before
+            if !newTitle.isEmpty, hasTrack, isSettled, isPlaying, incomingKey != trackKey {
+                if incomingKey == candidateKey { clearCandidate() }
+                return
+            }
             clear()
             return
         }
         // snapshot our own clock before this report changes anything
         let now = Date()
-        let isNewTrack = "\(newTitle)\u{1f}\(newArtist)" != lastTrackKey
+        let isNewTrack = incomingKey != lastTrackKey
         let wasPlaying = isPlaying
         let predicted = position(at: now)
+        let confirmed = Self.isConfirmedMusic(msg, artist: newArtist, album: newAlbum, bundle: newBundle)
+
+        // an unconfirmed new track doesn't displace the settled one yet: it may be the
+        // provisional first publish of a feed video whose full metadata filters it out ~0.5s
+        // later. a confirming publish applies it at once; one that never confirms applies
+        // when its candidate window expires (see holdCandidate)
+        let candidateIsDue = incomingKey == candidateKey && candidateDue
+        if isSettled, isNewTrack, !confirmed, !candidateIsDue {
+            holdCandidate(incomingKey)
+            return
+        }
+        if !candidateKey.isEmpty { clearCandidate() }
 
         title = newTitle
         artist = newArtist
@@ -302,7 +330,6 @@ final class NowPlaying {
         bundleID = newBundle
         if let c = msg["commands"] as? [Int] { commands = Set(c) }
 
-        let confirmed = Self.isConfirmedMusic(msg, artist: newArtist, album: newAlbum, bundle: newBundle)
         settle(instant: confirmed, isNewTrack: isNewTrack)
 
         if let e = msg["ElapsedTime"] as? Double {
@@ -436,9 +463,32 @@ final class NowPlaying {
         }
     }
 
+    /// park an unconfirmed new track for one settle window. expiry refreshes the bridge so the
+    /// still-current publish comes back marked due and applies normally
+    private func holdCandidate(_ key: String) {
+        guard key != candidateKey else { return }
+        candidateKey = key
+        candidateDue = false
+        candidateTask?.cancel()
+        candidateTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard let self, !Task.isCancelled, self.candidateKey == key else { return }
+            self.candidateDue = true
+            self.bridge.send("refresh")
+        }
+    }
+
+    private func clearCandidate() {
+        candidateKey = ""
+        candidateDue = false
+        candidateTask?.cancel()
+        candidateTask = nil
+    }
+
     private func clear() {
         settleTask?.cancel()
         settleTask = nil
+        clearCandidate()
         if isSettled { isSettled = false }
         guard hasTrack else { return }
         if sourceArtwork != nil { needsArtRefresh = true }
