@@ -82,10 +82,19 @@ export interface Prefs {
   lingerMinutes: number;
 }
 
+export interface UpdateState {
+  currentVersion: string;
+  availableVersion: string | null;
+  isChecking: boolean;
+  isUpdating: boolean;
+  statusMessage: string | null;
+}
+
 export interface AppSnapshot {
   track: TrackState;
   lyrics: LyricsState;
   audio: AudioState;
   prefs: Prefs;
   displays: DisplayInfo[];
+  update: UpdateState;
 }

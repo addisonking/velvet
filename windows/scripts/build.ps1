@@ -1,3 +1,5 @@
+# builds the windows installer natively (what the release workflow runs)
+# usage: $env:VERSION = "1.2.3"; ./windows/scripts/build.ps1 [-Arch x64|arm64]
 param(
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64"
@@ -6,23 +8,20 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Target = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
-$OutDir = Join-Path $Root "build\win-$Arch"
+$Version = if ($env:VERSION) { $env:VERSION } else { "0.0.0" }
 
 Push-Location $Root
 try {
-    bun install
-    bun run build
+    bun install --frozen-lockfile
+    if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
+    bun tauri build --target $Target --bundles nsis --config "{\`"version\`":\`"$Version\`"}"
+    if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
+
+    $OutDir = Join-Path $Root "build"
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $Installer = Join-Path $OutDir "Velvet-Setup-$Arch.exe"
+    Copy-Item -Force "src-tauri\target\$Target\release\bundle\nsis\Velvet_${Version}_$Arch-setup.exe" $Installer
+    Write-Host "built $Installer"
 } finally {
     Pop-Location
 }
-
-Push-Location (Join-Path $Root "src-tauri")
-try {
-    cargo build --release --target $Target
-} finally {
-    Pop-Location
-}
-
-New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-Copy-Item -Force (Join-Path $Root "src-tauri\target\$Target\release\Velvet.exe") (Join-Path $OutDir "Velvet.exe")
-Write-Host "built $OutDir\Velvet.exe"

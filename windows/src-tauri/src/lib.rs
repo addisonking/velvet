@@ -5,6 +5,7 @@ mod lyrics;
 mod media;
 mod models;
 mod prefs;
+mod update;
 mod win32;
 
 use std::sync::{
@@ -28,11 +29,14 @@ const POPOVER_W: f64 = 340.0;
 const POPOVER_H: f64 = 510.0;
 const MENU_W: f64 = 256.0;
 const MENU_H: f64 = 224.0;
+const MENU_ROW_H: f64 = 32.0;
 const PILL_W: f64 = 216.0;
 const PILL_H: f64 = 32.0;
 
 /// Hide desktop backdrop/player after playback has been continuously paused this long.
 const PAUSE_DESKTOP_HIDE_MS: i64 = 10_000;
+/// Velvet runs for weeks from the tray, so look for updates periodically, not just at launch.
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Ignore spurious blur events immediately after showing a tray popup (Win11 overflow dismissal race).
 const POPUP_BLUR_GRACE_MS: i64 = 400;
 
@@ -54,6 +58,7 @@ struct AppState {
     paused_since_ms: AtomicI64,
     desktop_paused_hidden: AtomicBool,
     lock_is_preview: AtomicBool,
+    update: Mutex<update::UpdateState>,
 }
 
 fn now_ms() -> i64 {
@@ -269,7 +274,8 @@ async fn show_menu_async(app: &AppHandle) {
         app.state::<AppState>()
             .last_menu_show_ms
             .store(now_ms(), Ordering::Relaxed);
-        position_bottom_right(&win, MENU_W, MENU_H);
+        let has_update = app.state::<AppState>().update.lock().unwrap().release.is_some();
+        position_bottom_right(&win, MENU_W, MENU_H + if has_update { MENU_ROW_H } else { 0.0 });
         let _ = app.emit("velvet:window-shown", "menu");
         let _ = win.show();
         if let Some(hwnd) = hwnd_of(&win) {
@@ -719,12 +725,14 @@ async fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String>
     }
     let prefs = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
     let displays = win32::get_display_infos();
+    let update = state.update.lock().map(|g| g.clone()).unwrap_or_default();
     Ok(AppSnapshot {
         track,
         lyrics,
         audio,
         prefs,
         displays,
+        update,
     })
 }
 
@@ -875,15 +883,105 @@ async fn hide_popups(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn quit_app(app: AppHandle) -> Result<(), String> {
+    quit_async(&app).await;
+    Ok(())
+}
+
+async fn quit_async(app: &AppHandle) {
     {
         let lock = app.state::<AppState>().win_ops.clone();
         let _g = lock.lock().await;
-        teardown_desktop_backdrop_locked(&app);
+        teardown_desktop_backdrop_locked(app);
     }
     let mon = primary_monitor();
     lockscreen::sync_lock_wallpaper(false, None, Default::default(), mon.rect.width, mon.rect.height);
     win32::set_keep_awake(false);
     app.exit(0);
+}
+
+// ============================= Updates =============================
+
+fn set_update(app: &AppHandle, f: impl FnOnce(&mut update::UpdateState)) {
+    let state = app.state::<AppState>();
+    let updated = {
+        let mut g = state.update.lock().unwrap();
+        f(&mut g);
+        g.clone()
+    };
+    let _ = app.emit("velvet:update", &updated);
+}
+
+async fn check_for_updates_async(app: &AppHandle, user_initiated: bool) {
+    let current = {
+        let state = app.state::<AppState>();
+        let mut g = state.update.lock().unwrap();
+        if g.is_checking || g.is_updating {
+            return;
+        }
+        g.is_checking = true;
+        g.current_version.clone()
+    };
+    set_update(app, |u| u.status_message = None);
+    let result = update::fetch_latest(&current).await;
+    set_update(app, |u| {
+        u.is_checking = false;
+        match result {
+            Ok(release) => {
+                if release.is_none() && user_initiated {
+                    u.status_message = Some("Up to date".into());
+                }
+                u.available_version = release.as_ref().map(|r| r.version.clone());
+                u.release = release;
+            }
+            Err(e) => {
+                eprintln!("velvet: update check failed: {e}");
+                if user_initiated {
+                    u.status_message = Some("Couldn't check for updates".into());
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn update_check(app: AppHandle, user_initiated: bool) -> Result<(), String> {
+    check_for_updates_async(&app, user_initiated).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    let (release, current) = {
+        let state = app.state::<AppState>();
+        let mut g = state.update.lock().unwrap();
+        let Some(release) = g.release.clone().filter(|_| !g.is_updating) else {
+            return Ok(());
+        };
+        g.is_updating = true;
+        (release, g.current_version.clone())
+    };
+    set_update(&app, |u| u.status_message = Some(format!("Downloading v{}…", release.version)));
+
+    let result = match update::download(&release, &current).await {
+        Ok(path) => update::launch_installer(&path).map_err(update::DownloadError::Failed),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => quit_async(&app).await,
+        Err(e) => {
+            let message = match e {
+                update::DownloadError::BadSignature => "Update signature invalid".to_string(),
+                update::DownloadError::Failed(e) => {
+                    eprintln!("velvet: update install failed: {e}");
+                    "Update failed".to_string()
+                }
+            };
+            set_update(&app, |u| {
+                u.is_updating = false;
+                u.status_message = Some(message);
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1090,6 +1188,19 @@ pub fn run() {
                 paused_since_ms: AtomicI64::new(0),
                 desktop_paused_hidden: AtomicBool::new(false),
                 lock_is_preview: AtomicBool::new(false),
+                update: Mutex::new(update::UpdateState {
+                    current_version: app.package_info().version.to_string(),
+                    ..Default::default()
+                }),
+            });
+
+            let h_update = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(UPDATE_CHECK_INTERVAL);
+                loop {
+                    tick.tick().await;
+                    check_for_updates_async(&h_update, false).await;
+                }
             });
 
             // Background pause watchdog: auto-dismiss desktop background if paused > 10s
@@ -1180,6 +1291,8 @@ pub fn run() {
             toggle_menu,
             hide_popups,
             quit_app,
+            update_check,
+            update_install,
         ])
         .build(tauri::generate_context!())
         .expect("error building velvet")

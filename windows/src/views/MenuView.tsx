@@ -11,7 +11,7 @@ const tiles: { key: ToggleKey; label: string; icon: IconName }[] = [
 ];
 
 export function MenuView({ state }: { state: VelvetState }) {
-  const { prefs, track } = state;
+  const { prefs, track, update } = state;
   const showSeq = useWindowShown("menu");
   useEscape(() => run("hide_popups"));
 
@@ -58,6 +58,13 @@ export function MenuView({ state }: { state: VelvetState }) {
         onClick={() => run("preview_lock_screen")}
       />
       <MenuRow label="Settings…" onClick={() => run("open_settings")} />
+      {update.availableVersion && (
+        <MenuRow
+          label={update.isUpdating ? `Updating to v${update.availableVersion}…` : `Install Velvet v${update.availableVersion}`}
+          disabled={update.isUpdating}
+          onClick={() => run("update_install")}
+        />
+      )}
 
       <Divider />
 

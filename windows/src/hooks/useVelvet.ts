@@ -9,6 +9,7 @@ import type {
   LyricsState,
   Prefs,
   TrackState,
+  UpdateState,
 } from "../types";
 import { clamp } from "../lib/util";
 
@@ -36,6 +37,14 @@ export const idleTrack: TrackState = {
 const idleLyrics: LyricsState = { status: "idle", trackKey: "", lines: [] };
 
 const idleAudio: AudioState = { volume: 1, muted: false, devices: [], levels: [], signalPresent: false };
+
+const idleUpdate: UpdateState = {
+  currentVersion: "",
+  availableVersion: null,
+  isChecking: false,
+  isUpdating: false,
+  statusMessage: null,
+};
 
 const defaultPrefs: Prefs = {
   lockScreen: true,
@@ -140,6 +149,7 @@ const mock: AppSnapshot = {
     { id: "d1", name: "Display 1", isPrimary: true, width: 2560, height: 1440 },
     { id: "d2", name: "Display 2", isPrimary: false, width: 1920, height: 1080 },
   ],
+  update: { ...idleUpdate, currentVersion: "0.0.0" },
 };
 
 let mockLevelsTimer: number | undefined;
@@ -248,6 +258,7 @@ export interface VelvetState {
   audio: AudioState;
   prefs: Prefs;
   displays: DisplayInfo[];
+  update: UpdateState;
 }
 
 export function useVelvet(): VelvetState {
@@ -257,6 +268,7 @@ export function useVelvet(): VelvetState {
   const [audio, setAudio] = useState<AudioState>(idleAudio);
   const [prefs, setPrefs] = useState<Prefs>(defaultPrefs);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
+  const [update, setUpdate] = useState<UpdateState>(idleUpdate);
 
   useEffect(() => {
     // Events that arrive before the snapshot resolves are newer than it; don't clobber them.
@@ -278,6 +290,10 @@ export function useVelvet(): VelvetState {
         seen.add("prefs");
         setPrefs(p);
       }),
+      subscribe<UpdateState>("velvet:update", (u) => {
+        seen.add("update");
+        setUpdate(u);
+      }),
     ];
 
     let alive = true;
@@ -288,6 +304,7 @@ export function useVelvet(): VelvetState {
         if (!seen.has("lyrics")) setLyrics(s.lyrics);
         if (!seen.has("audio")) setAudio(s.audio);
         if (!seen.has("prefs")) setPrefs(s.prefs);
+        if (!seen.has("update")) setUpdate(s.update);
         setDisplays(s.displays);
       })
       .catch(() => {})
@@ -299,7 +316,7 @@ export function useVelvet(): VelvetState {
     };
   }, []);
 
-  return { ready, track, lyrics, audio, prefs, displays };
+  return { ready, track, lyrics, audio, prefs, displays, update };
 }
 
 /** Audio levels, kept out of `useVelvet` so ~30 Hz updates only re-render the waveform. */

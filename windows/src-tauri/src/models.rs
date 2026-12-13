@@ -169,7 +169,7 @@ pub struct PrefsPatch {
     pub linger_minutes: Option<i32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub track: TrackState,
@@ -177,6 +177,7 @@ pub struct AppSnapshot {
     pub audio: AudioState,
     pub prefs: Prefs,
     pub displays: Vec<DisplayInfo>,
+    pub update: crate::update::UpdateState,
 }
 
 pub fn fnv1a_64(input: &str) -> u64 {

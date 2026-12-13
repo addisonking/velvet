@@ -16,7 +16,7 @@ function update(patch: Partial<Prefs>) {
 }
 
 export function SettingsView({ state }: { state: VelvetState }) {
-  const { prefs, displays, track } = state;
+  const { prefs, displays, track, update: updater } = state;
   const multi = displays.length > 1;
   const primary = displays.find((d) => d.isPrimary) ?? displays[0];
   const desktopDisplay =
@@ -37,14 +37,9 @@ export function SettingsView({ state }: { state: VelvetState }) {
             description="Syncs album art to the Windows lock screen (Win+L) and full overlay (Ctrl+Alt+L)"
             control={
               <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  disabled={!track.hasTrack}
-                  onClick={() => run("preview_lock_screen")}
-                  className="h-7 rounded-md border border-white/[0.08] bg-white/[0.06] px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/[0.10] active:bg-white/[0.04] disabled:opacity-40 disabled:hover:bg-white/[0.06]"
-                >
+                <Button disabled={!track.hasTrack} onClick={() => run("preview_lock_screen")}>
                   Preview
-                </button>
+                </Button>
                 <Toggle checked={prefs.lockScreen} onChange={(v) => update({ lockScreen: v })} label="Lock Screen" />
               </div>
             }
@@ -148,11 +143,26 @@ export function SettingsView({ state }: { state: VelvetState }) {
               <Toggle checked={prefs.musicOnly} onChange={(v) => update({ musicOnly: v })} label="Music only" />
             }
           />
+          <Row
+            title={`Version ${updater.currentVersion}`}
+            description={updater.statusMessage ?? undefined}
+            control={
+              updater.availableVersion ? (
+                <Button disabled={updater.isUpdating} onClick={() => run("update_install")}>
+                  {updater.isUpdating ? "Installing…" : `Install v${updater.availableVersion}`}
+                </Button>
+              ) : (
+                <Button disabled={updater.isChecking} onClick={() => run("update_check", { userInitiated: true })}>
+                  {updater.isChecking ? "Checking…" : "Check for Updates"}
+                </Button>
+              )
+            }
+          />
         </Card>
 
         <footer className="mt-6 text-center text-[12px] leading-5 text-white/42">
-          <div>Velvet 1.0.2</div>
           <div>Press Ctrl+Alt+L anytime to preview the lock screen.</div>
+          <div>Lyrics from LRCLIB</div>
         </footer>
       </main>
     </div>
@@ -200,6 +210,27 @@ function SubRow({ title, children }: { title: string; children: ReactNode }) {
       <div className="min-w-0 flex-1 text-[13px] leading-5 text-white/85">{title}</div>
       <div className="shrink-0">{children}</div>
     </div>
+  );
+}
+
+function Button({
+  disabled = false,
+  onClick,
+  children,
+}: {
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="h-7 rounded-md border border-white/[0.08] bg-white/[0.06] px-3 text-[12px] font-medium text-white transition-colors hover:bg-white/[0.10] active:bg-white/[0.04] disabled:opacity-40 disabled:hover:bg-white/[0.06]"
+    >
+      {children}
+    </button>
   );
 }
 

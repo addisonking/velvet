@@ -36,14 +36,16 @@ Grant **System Audio Recording** when prompted so the live waveform reacts to pl
 
 ### Windows 11
 
-Built with Tauri v2 (Rust + WebView2, single standalone `Velvet.exe` for `x64` or `arm64`, no runtime install required).
+Download `Velvet-Setup-x64.exe` (or `-arm64`) from the [latest release](https://github.com/addisonking/velvet/releases/latest) and run it. It installs per user, no admin needed. The installer isn't code signed yet, so SmartScreen asks first: **More info → Run anyway**.
+
+To build it yourself (Tauri v2, Rust + WebView2), on Windows with `bun` and Rust:
 
 ```powershell
 .\windows\scripts\build.ps1 -Arch x64
-.\windows\build\win-x64\Velvet.exe
+.\windows\build\Velvet-Setup-x64.exe
 ```
 
-Or cross-compile from macOS (with `bun`, `cargo-xwin`, and `lld`):
+Or cross-compile from macOS (with `bun`, `cargo-xwin`, `llvm`, `lld` and `makensis`):
 
 ```sh
 ./windows/scripts/build.sh x64
@@ -51,7 +53,7 @@ Or cross-compile from macOS (with `bun`, `cargo-xwin`, and `lld`):
 
 ## Updates
 
-Velvet checks GitHub releases on launch, and on demand from **Check for Updates…** in the app menu or Settings. Updates are signed (ed25519; the key never leaves the maintainer's keychain) and install in place, so keep Velvet in `/Applications`. Copies from before the updater shipped update by hand, once.
+Velvet checks GitHub releases on launch, and on demand from **Check for Updates…** in the app menu or Settings. Updates are signed (ed25519; the key never leaves the maintainer's keychain) and install in place, so keep Velvet in `/Applications`. On Windows it also checks every 12 hours and installs from the tray menu or Settings. Copies from before the updater shipped update by hand, once.
 
 ## Releasing
 

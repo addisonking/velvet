@@ -50,6 +50,10 @@ pub fn load_prefs() -> Prefs {
     }
     if let Some(enabled) = run_entry_exists() {
         prefs.launch_at_login = enabled;
+        // repoint the entry at this exe, in case velvet was reinstalled somewhere else
+        if enabled {
+            let _ = set_run_entry(true);
+        }
     }
     prefs
 }
