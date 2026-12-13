@@ -14,7 +14,10 @@ Push-Location $Root
 try {
     bun install --frozen-lockfile
     if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
-    bun tauri build --target $Target --bundles nsis --config "{\`"version\`":\`"$Version\`"}"
+    # a file, because powershell mangles quotes in json passed to native commands
+    $Config = Join-Path ([IO.Path]::GetTempPath()) "velvet-version.json"
+    @{ version = $Version } | ConvertTo-Json | Set-Content -Encoding ascii $Config
+    bun tauri build --target $Target --bundles nsis --config $Config
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
 
     $OutDir = Join-Path $Root "build"
