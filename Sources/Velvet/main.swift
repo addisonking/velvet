@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         desktop = DesktopController()
         menuBar = MenuBarController()
         menuBar.openSettings = { [weak self] in self?.settings.show() }
+        Task { await UpdateChecker.shared.checkForUpdates() }
 
         if CommandLine.arguments.contains("--preview-lock") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.lockScreen.showPreview() }
@@ -51,11 +52,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSettings() { settings.show() }
 
+    @objc func checkForUpdates() {
+        Task { await UpdateChecker.shared.checkForUpdates(userInitiated: true) }
+    }
+
     private func buildMainMenu() -> NSMenu {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let app = NSMenu()
         app.addItem(withTitle: "About Velvet", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         app.addItem(.separator())
