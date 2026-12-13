@@ -31,3 +31,7 @@ open /Applications/Velvet.app
 ```
 
 Grant **System Audio Recording** when prompted so the live waveform reacts to playback.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
