@@ -2,7 +2,7 @@
 
 # Velvet
 
-Native macOS (Tahoe 26+) now-playing app for your Lock Screen, Desktop, and Menu Bar. Works with YouTube Music in any browser, Spotify, Apple Music, and anything else that publishes to macOS Now Playing.
+Native macOS (Tahoe 26+) and Windows 11 (x64 / ARM64) now-playing app for your Lock Screen, Desktop, and Menu Bar / Taskbar. Works with YouTube Music in any browser, Spotify, Apple Music, and anything else that publishes to system media controls.
 
 ![Lock Screen](assets/promo-lock.png)
 
@@ -22,6 +22,8 @@ Native macOS (Tahoe 26+) now-playing app for your Lock Screen, Desktop, and Menu
 
 ## Build & Run
 
+### macOS
+
 Requires macOS 26+ and Xcode 26+.
 
 ```sh
@@ -32,9 +34,26 @@ open /Applications/Velvet.app
 
 Grant **System Audio Recording** when prompted so the live waveform reacts to playback.
 
+### Windows 11
+
+Download `Velvet-Setup-x64.exe` (or `-arm64`) from the [latest release](https://github.com/addisonking/velvet/releases/latest) and run it. It installs per user, no admin needed. The installer isn't code signed yet, so SmartScreen asks first: **More info → Run anyway**.
+
+To build it yourself (Tauri v2, Rust + WebView2), on Windows with `bun` and Rust:
+
+```powershell
+.\windows\scripts\build.ps1 -Arch x64
+.\windows\build\Velvet-Setup-x64.exe
+```
+
+Or cross-compile from macOS (with `bun`, `cargo-xwin`, `llvm`, `lld` and `makensis`):
+
+```sh
+./windows/scripts/build.sh x64
+```
+
 ## Updates
 
-Velvet checks GitHub releases on launch, and on demand from **Check for Updates…** in the app menu or Settings. Updates are signed (ed25519; the key never leaves the maintainer's keychain) and install in place, so keep Velvet in `/Applications`. Copies from before the updater shipped update by hand, once.
+Velvet checks GitHub releases on launch, and on demand from **Check for Updates…** in the app menu or Settings. Updates are signed (ed25519; the key never leaves the maintainer's keychain) and install in place, so keep Velvet in `/Applications`. On Windows it also checks every 12 hours and installs from the tray menu or Settings. Copies from before the updater shipped update by hand, once.
 
 ## Releasing
 

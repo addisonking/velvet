@@ -1,0 +1,56 @@
+name: Windows build
+description: Test, build and smoke test the windows installers (windows/build/Velvet-Setup-{x64,arm64}.exe)
+
+inputs:
+  version:
+    description: Version to stamp into the installers
+    default: 0.0.0
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+    - name: Add arm64 target
+      shell: pwsh
+      run: rustup target add aarch64-pc-windows-msvc
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: windows/src-tauri
+
+    - name: Build installers
+      shell: pwsh
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        ./windows/scripts/build.ps1 -Arch x64
+        ./windows/scripts/build.ps1 -Arch arm64
+
+    # after the build, since tauri's context macro needs the built frontend
+    - name: Test
+      shell: pwsh
+      working-directory: windows/src-tauri
+      run: cargo test --lib
+
+    # install, launch, and uninstall the x64 build the way a user would
+    - name: Smoke test
+      shell: pwsh
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        $p = Start-Process windows/build/Velvet-Setup-x64.exe -ArgumentList '/S' -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "installer exited with $($p.ExitCode)" }
+        $exe = "$env:LOCALAPPDATA\Velvet\Velvet.exe"
+        $installed = (Get-Item $exe).VersionInfo.ProductVersion
+        Write-Host "installed $installed"
+        if ($installed -ne $env:VERSION) { throw "expected $env:VERSION" }
+
+        $app = Start-Process $exe -PassThru
+        Start-Sleep -Seconds 15
+        if ($app.HasExited) { throw "velvet exited with $($app.ExitCode)" }
+        Stop-Process -Id $app.Id -Force
+
+        Start-Process "$env:LOCALAPPDATA\Velvet\uninstall.exe" -ArgumentList '/S' -Wait
+        for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep -Seconds 1 }
+        if (Test-Path $exe) { throw "uninstall left $exe behind" }

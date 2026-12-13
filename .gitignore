@@ -7,3 +7,8 @@ DerivedData/
 .DS_Store
 *.zip
 *.dmg
+windows/build/
+windows/dist/
+windows/node_modules/
+windows/src-tauri/target/
+windows/src-tauri/gen/schemas/macOS-schema.json
