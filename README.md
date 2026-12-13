@@ -2,7 +2,7 @@
 
 # Velvet
 
-Native macOS (Tahoe 26+) now-playing app for your Lock Screen, Desktop, and Menu Bar. Works with YouTube Music in any browser, Spotify, Apple Music, and anything else that publishes to macOS Now Playing.
+Native macOS (Tahoe 26+) and Windows 11 (x64 / ARM64) now-playing app for your Lock Screen, Desktop, and Menu Bar / Taskbar. Works with YouTube Music in any browser, Spotify, Apple Music, and anything else that publishes to system media controls.
 
 ![Lock Screen](assets/promo-lock.png)
 
@@ -22,6 +22,8 @@ Native macOS (Tahoe 26+) now-playing app for your Lock Screen, Desktop, and Menu
 
 ## Build & Run
 
+### macOS
+
 Requires macOS 26+ and Xcode 26+.
 
 ```sh
@@ -31,6 +33,21 @@ open /Applications/Velvet.app
 ```
 
 Grant **System Audio Recording** when prompted so the live waveform reacts to playback.
+
+### Windows 11
+
+Built with Tauri v2 (Rust + WebView2, single standalone `Velvet.exe` for `x64` or `arm64`, no runtime install required).
+
+```powershell
+.\windows\scripts\build.ps1 -Arch x64
+.\windows\build\win-x64\Velvet.exe
+```
+
+Or cross-compile from macOS (with `bun`, `cargo-xwin`, and `lld`):
+
+```sh
+./windows/scripts/build.sh x64
+```
 
 ## Updates
 
