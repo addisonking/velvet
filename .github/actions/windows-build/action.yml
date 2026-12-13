@@ -19,11 +19,6 @@ runs:
       with:
         workspaces: windows/src-tauri
 
-    - name: Test
-      shell: pwsh
-      working-directory: windows/src-tauri
-      run: cargo test --lib
-
     - name: Build installers
       shell: pwsh
       env:
@@ -31,6 +26,12 @@ runs:
       run: |
         ./windows/scripts/build.ps1 -Arch x64
         ./windows/scripts/build.ps1 -Arch arm64
+
+    # after the build, since tauri's context macro needs the built frontend
+    - name: Test
+      shell: pwsh
+      working-directory: windows/src-tauri
+      run: cargo test --lib
 
     # install, launch, and uninstall the x64 build the way a user would
     - name: Smoke test
