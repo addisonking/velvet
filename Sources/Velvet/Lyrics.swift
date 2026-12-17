@@ -213,31 +213,43 @@ final class Lyrics {
 
 enum LRC {
     private static let stamp = try! NSRegularExpression(pattern: #"\[(\d+):(\d+(?:\.\d+)?)\]"#)
+    private static let endTag = try! NSRegularExpression(pattern: #"\[end:(\d+):(\d+(?:\.\d+)?)\]"#, options: .caseInsensitive)
     private static let wordStamp = try! NSRegularExpression(pattern: #"<(\d+):(\d+(?:\.\d+)?)>"#)
 
     static func parse(_ text: String) -> [LyricLine] {
-        var raw: [(Double, String)] = []
+        var raw: [(start: Double, end: Double?, body: String)] = []
         for line in text.components(separatedBy: .newlines) {
             let ns = line as NSString
             let matches = stamp.matches(in: line, range: NSRange(location: 0, length: ns.length))
             guard let last = matches.last else { continue }
-            let body = ns.substring(from: last.range.upperBound).trimmingCharacters(in: .whitespaces)
+            var body = ns.substring(from: last.range.upperBound)
+            var explicitEnd: Double?
+            let bodyNS = body as NSString
+            let endMatches = endTag.matches(in: body, range: NSRange(location: 0, length: bodyNS.length))
+            if let lastEnd = endMatches.last {
+                let min = Double(bodyNS.substring(with: lastEnd.range(at: 1))) ?? 0
+                let sec = Double(bodyNS.substring(with: lastEnd.range(at: 2))) ?? 0
+                explicitEnd = min * 60 + sec
+                body = endTag.stringByReplacingMatches(in: body, range: NSRange(location: 0, length: bodyNS.length), withTemplate: "")
+            }
+            body = body.trimmingCharacters(in: .whitespaces)
             for m in matches {
                 let min = Double(ns.substring(with: m.range(at: 1))) ?? 0
                 let sec = Double(ns.substring(with: m.range(at: 2))) ?? 0
-                raw.append((min * 60 + sec, body))
+                raw.append((min * 60 + sec, explicitEnd, body))
             }
         }
-        raw.sort { $0.0 < $1.0 }
+        raw.sort { $0.start < $1.start }
 
         var out: [LyricLine] = []
         for (i, entry) in raw.enumerated() {
-            let (start, body) = entry
-            let nextStart = i + 1 < raw.count ? raw[i + 1].0 : start + 6
-            let hasExplicitEnd = i + 1 < raw.count && raw[i + 1].1.isEmpty
+            let (start, explicitEnd, body) = entry
+            let nextStart = i + 1 < raw.count ? raw[i + 1].start : start + 6
+            let end = explicitEnd.map { max($0, start) } ?? nextStart
+            let hasExplicitEnd = explicitEnd != nil || (i + 1 < raw.count && raw[i + 1].body.isEmpty)
             guard !body.isEmpty else { continue }
-            let (plain, words) = splitWords(body, start: start, end: nextStart, hasExplicitEnd: hasExplicitEnd)
-            out.append(LyricLine(id: out.count, start: start, end: nextStart, text: plain, words: words))
+            let (plain, words) = splitWords(body, start: start, end: end, hasExplicitEnd: hasExplicitEnd)
+            out.append(LyricLine(id: out.count, start: start, end: end, text: plain, words: words))
         }
         return out
     }
