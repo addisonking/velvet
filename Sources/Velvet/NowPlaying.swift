@@ -62,6 +62,8 @@ final class NowPlaying {
     private var candidateKey = ""
     private var candidateDue = false
     private var candidateTask: Task<Void, Never>?
+    /// expires a track held behind a filtered video once its duration runs out
+    private var heldExpiryTask: Task<Void, Never>?
     var trackKey: String { "\(title)\u{1f}\(artist)" }
 
     private static var appNameCache: [String: String] = [:]
@@ -105,8 +107,8 @@ final class NowPlaying {
         bridge.start()
         observeAudioRouteChanges()
         track { [weak self] in
-            _ = Prefs.shared.musicOnly
-            self?.bridge.send("refresh")
+            let on = Prefs.shared.musicOnly
+            self?.bridge.send("musicOnly \(on ? 1 : 0)")
         }
         track { [weak self] in
             _ = Prefs.shared.motionArtwork
@@ -274,7 +276,7 @@ final class NowPlaying {
 
     // MARK: bridge messages
 
-    private func apply(_ event: BridgeMessage) {
+    func apply(_ event: BridgeMessage) {
         let msg = event.info
         guard msg["type"] as? String == "info" else {
             clear()
@@ -289,11 +291,16 @@ final class NowPlaying {
             // an unmuted browser video stole now playing from the music player, which keeps
             // playing behind it but never reclaims the origin until its play state cycles.
             // the filtered player is invisible to velvet either way, so a playing settled track
-            // stays up instead of blanking until that cycle. a paused track, and the filtered
-            // track reclassifying itself, still clear as before
+            // stays up instead of blanking until that cycle, expiring once its duration runs out.
+            // a paused track, and the filtered track reclassifying itself, still clear as before
             if !newTitle.isEmpty, hasTrack, isSettled, isPlaying, incomingKey != trackKey {
-                if incomingKey == candidateKey { clearCandidate() }
-                return
+                let r = rate > 0 ? rate : 1
+                let unclamped = elapsed + Date().timeIntervalSince(timestamp) * r
+                if duration <= 0 || unclamped < duration + 2 {
+                    if incomingKey == candidateKey { clearCandidate() }
+                    if duration > 0 { scheduleHeldExpiry(in: (duration - unclamped + 2) / r) }
+                    return
+                }
             }
             clear()
             return
@@ -315,6 +322,7 @@ final class NowPlaying {
             return
         }
         if !candidateKey.isEmpty { clearCandidate() }
+        cancelHeldExpiry()
 
         title = newTitle
         artist = newArtist
@@ -344,7 +352,7 @@ final class NowPlaying {
         if trackKey != lastTrackKey {
             lastTrackKey = trackKey
             lastAlbumKey = newAlbumKey
-            if artSame && artwork != nil {
+            if sameAlbum && artSame && artwork != nil {
                 // identical cover bytes (same album): keep existing artwork/backdrop/palette with zero work
                 endHold()
             } else if sameAlbum && catalogArtwork != nil && catalogMatchesAlbum {
@@ -359,7 +367,7 @@ final class NowPlaying {
             }
             lookupMotionArtwork()
             Lyrics.shared.load(title: title, artist: artist, album: album, duration: duration)
-        } else if artSame && artworkIsStale && sourceArtwork != nil {
+        } else if sameAlbum && artSame && artworkIsStale && sourceArtwork != nil {
             // bridge confirmed the cover is identical to the held cover
             endHold()
         }
@@ -378,7 +386,10 @@ final class NowPlaying {
                 sourceArtworkHash = event.artworkHash
                 sourceArtworkLength = event.artworkLength
                 sourceArtworkWidth = width
-                if artworkIsStale && !sameAlbum { catalogArtwork = nil }
+                if artworkIsStale && !sameAlbum {
+                    catalogArtwork = nil
+                    catalogMatchesAlbum = false
+                }
                 endHold()
                 sourceArtwork = decoded.image
                 // a small thumbnail keeps the catalog lookup going so a hi-res copy can replace it
@@ -485,10 +496,27 @@ final class NowPlaying {
         candidateTask = nil
     }
 
+    private func scheduleHeldExpiry(in seconds: Double) {
+        guard heldExpiryTask == nil else { return }
+        let key = trackKey
+        heldExpiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(seconds, 0)))
+            guard let self, !Task.isCancelled, self.trackKey == key else { return }
+            self.heldExpiryTask = nil
+            self.clear()
+        }
+    }
+
+    private func cancelHeldExpiry() {
+        heldExpiryTask?.cancel()
+        heldExpiryTask = nil
+    }
+
     private func clear() {
         settleTask?.cancel()
         settleTask = nil
         clearCandidate()
+        cancelHeldExpiry()
         if isSettled { isSettled = false }
         guard hasTrack else { return }
         if sourceArtwork != nil { needsArtRefresh = true }
@@ -564,6 +592,7 @@ final class NowPlaying {
             if self.sourceArtwork != nil { self.needsArtRefresh = true }
             self.sourceArtwork = nil
             self.catalogArtwork = nil
+            self.catalogMatchesAlbum = false
             self.artworkChanged()
         }
     }
